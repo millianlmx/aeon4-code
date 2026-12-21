@@ -1,0 +1,5 @@
+#!/bin/sh
+R=/Applications/oMLX.app/Contents/Resources
+export PYTHONHOME="$R/Python/cpython-3.11" PYTHONDONTWRITEBYTECODE=1
+export PYTHONPATH="$R:$R/Python/framework-mlx-base/lib/python3.11/site-packages${PYTHONPATH:+:$PYTHONPATH}"
+exec "$R/Python/cpython-3.11/bin/python3" "$@"

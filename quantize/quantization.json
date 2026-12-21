@@ -1,0 +1,12 @@
+{
+  "parent": "AEON4-35B-A3B-LIBERATED-MLX-4bit",
+  "format": "MLX affine g64",
+  "weights_bytes": 34048308216,
+  "method": "calibrated-q4",
+  "rules": {
+    "^model[.]layers[.](?![01][.])[0-9]+[.]linear_attn[.](in_proj_qkv|in_proj_z|out_proj)$": 4,
+    "^lm_head$": 4,
+    "self_attn[.][qo]_proj$": 4
+  },
+  "correlation": 0.55
+}

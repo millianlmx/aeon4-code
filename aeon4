@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Launch a local AEON4 coding session from any project directory."""
+
+import argparse
+import http.client
+import os
+import shutil
+import signal
+import sys
+from contextlib import nullcontext
+
+from benchmark import bench, check
+from clients import CLIENTS, INSTALL, run, test_clients
+from omlx_setup import recipe, setup
+from runtime import CONTEXT, PROFILES, Endpoint, omlx_endpoint, private_server, splash_command, splash_env
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Recipe options go before the command. Client arguments go after it.")
+    parser.add_argument("--profile", choices=PROFILES, default="fast", help="default: fast")
+    parser.add_argument("--context", type=int, default=CONTEXT, help="maximum context, default: 262144")
+    backend = parser.add_mutually_exclusive_group()
+    backend.add_argument("--omlx", action="store_true", help="use local oMLX instead of starting Splash")
+    backend.add_argument("--connect", type=int, metavar="PORT", help="reuse an aeon4 serve process on localhost")
+    parser.add_argument("--port", type=int, default=8914, help="local port for serve (default: 8914)")
+    parser.add_argument("--tokens", type=int, default=768, help="bench: output limit per task")
+    parser.add_argument("--prompt-tokens", type=int, default=0, help="bench: size of the long coding prompts, e.g. 200000")
+    parser.add_argument("command", choices=["check", "test", "bench", "serve", "setup-omlx", "recipe", *CLIENTS])
+    parser.add_argument("args", nargs=argparse.REMAINDER)
+    opt = parser.parse_args()
+    command, profile = opt.command, PROFILES[opt.profile]
+    if command not in CLIENTS and command != "test" and opt.args:
+        parser.error("place launcher options before the command")
+    if not 4096 <= opt.context <= CONTEXT:
+        parser.error(f"--context must be between 4096 and {CONTEXT}")
+    if (opt.omlx or opt.connect is not None) and command not in (*CLIENTS, "check", "test", "bench"):
+        parser.error("--omlx and --connect apply only to check, test, bench and coding clients")
+    if command == "recipe":
+        print(recipe(profile, opt.context))
+        return 0
+    if command == "setup-omlx":
+        setup(omlx_endpoint(), opt.context)
+        return 0
+    if command == "serve":
+        if not 1 <= opt.port <= 65535:
+            parser.error("invalid --port")
+        cmd = splash_command(profile, opt.context, opt.port)
+        os.execve(cmd[0], cmd, splash_env(os.getenv("SPLASH_API_KEY", "")))
+    clients = [command] if command in CLIENTS else []
+    if command == "test":
+        clients = opt.args or [name for name in CLIENTS if shutil.which(name)]
+        if not clients:
+            parser.error("install a client first: opencode, omp or dsh")
+    for name in clients:
+        if name not in CLIENTS:
+            parser.error(f"unknown client {name!r}: use opencode, omp or dsh")
+        if not shutil.which(name):
+            parser.error(f"{name} not found on PATH. Install it first: {INSTALL[name]}")
+    if command == "bench":
+        if opt.tokens < 2 or (opt.prompt_tokens and opt.prompt_tokens < 4096):
+            parser.error("bench needs --tokens >= 2 and --prompt-tokens 0 or >= 4096")
+        if (opt.prompt_tokens or 128) + opt.tokens > opt.context:
+            parser.error("leave room for output tokens within --context")
+    if opt.omlx:
+        backend = nullcontext(omlx_endpoint())
+    elif opt.connect is not None:
+        backend = nullcontext(Endpoint(opt.connect, os.getenv("SPLASH_API_KEY", "")))
+    else:
+        backend = private_server(profile, opt.context)
+    with backend as api:
+        context = api.context(profile.model, opt.context)
+        print(f"{profile.model} · {api.base_url} · {context} token context", file=sys.stderr, flush=True)
+        if command == "check":
+            check(api, profile.model)
+        elif command == "test":
+            return test_clients(clients, api, profile.model, context)
+        elif command == "bench":
+            if (opt.prompt_tokens or 128) + opt.tokens > context:
+                parser.error(f"benchmark exceeds the server's {context}-token context")
+            bench(api, profile.model, opt.tokens, opt.prompt_tokens, opt.omlx)
+        else:
+            return run(command, api, profile.model, context, opt.args)
+    return 0
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, RuntimeError, ValueError, http.client.HTTPException) as exc:
+        sys.exit(f"aeon4: {exc}")
