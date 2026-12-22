@@ -1,0 +1,1782 @@
+--- a/Makefile
++++ b/Makefile
+@@ -65,6 +65,12 @@
+ 	$(MACOS_TARGET_FLAG)
+ ENGINE_CXXFLAGS := -std=c++20 -O3 -Wall -Wextra -Werror -Iruntime \
+ 	$(MACOS_TARGET_FLAG)
++# The deferred verification tape is a shared ABI. Record the same layout
++# in the engine, library and production build identity.
++ifeq ($(AEON4_DEFER_GDN),1)
++ENGINE_CXXFLAGS += -DAEON4_DEFER_GDN=1
++PROD_METALFLAGS += -DAEON4_DEFER_GDN=1
++endif
+ ENGINE_OBJCXXFLAGS := $(ENGINE_CXXFLAGS) -fobjc-arc
+ LIB := $(BUILD)/splash.metallib
+ # The spin of awake host steps reaches a memory scope through Metal's internals
+--- a/dev/native.mk
++++ b/dev/native.mk
+@@ -1,6 +1,6 @@
+ ENGINE_TEST_BUILD := $(BUILD)/engine-tests
+ ENGINE_TEST_CXXFLAGS := -std=c++20 -O2 -Wall -Wextra -Werror -Iruntime -Idev \
+-	$(MACOS_TARGET_FLAG)
++	$(MACOS_TARGET_FLAG) $(filter -DAEON4_DEFER_GDN=%,$(ENGINE_CXXFLAGS))
+ # Production flags less -O3, so Metal optimizes at its default -O2. With
+ # metal 32023 the kernels built with them get the same AIR as at -O3, but
+ # three production kernels do not (shared/gguf_linear, moe_gguf,
+@@ -18,7 +18,7 @@
+ 	$(call shell-quote,$(TEST_METALFLAGS)) | shasum -a 256 | cut -c1-16)
+ ENGINE_SANITIZER_BUILD := $(BUILD)/sanitizers
+ ENGINE_SANITIZER_CXXFLAGS := -std=c++20 -O1 -g -fno-omit-frame-pointer \
+-	-Wall -Wextra -Werror -Iruntime -Idev $(MACOS_TARGET_FLAG)
++	-Wall -Wextra -Werror -Iruntime -Idev $(MACOS_TARGET_FLAG) $(filter -DAEON4_DEFER_GDN=%,$(ENGINE_CXXFLAGS))
+ SANITIZER_CONFIG_DIGEST := $(shell printf '%s\0' $(NATIVE_CONFIG_DIGEST) \
+ 	$(call shell-quote,$(ENGINE_SANITIZER_CXXFLAGS)) \
+ 	| shasum -a 256 | cut -c1-16)
+--- a/runtime/metal/abi/GDN.h
++++ b/runtime/metal/abi/GDN.h
+@@ -9,6 +9,12 @@
+ 
+ #include "metal/abi/ExecutionGeometry.h"
+ 
++// Must agree in the host and Metal builds: this changes the running tape's
++// stride, never the serialized or cached state.
++#ifndef AEON4_DEFER_GDN
++#define AEON4_DEFER_GDN 0
++#endif
++
+ // The taps of the GDN short convolution: a channel's input at a token and at
+ // the SPLASH_GDN_CONVOLUTION_TAPS - 1 tokens before it, which a state cell
+ // carries as that many rows of every channel.
+@@ -129,10 +135,43 @@
+   return gdn_tape_decay_offset(conv_dim, kv_width) +
+          uint64_t(SPLASH_TARGET_VERIFY_ROWS) * value_heads * 4;
+ }
++// A single short 35B block projects into the tape itself. Only the first
++// 8192 values of each packed row survive as convolution history. A projection
++// tile may write padding rows after the eighth: the following fields become
++// live only in the subsequent GDN dispatch.
++#define GDN_PACKED_WIDTH 12544u
++#ifdef __METAL_VERSION__
++using GdnTapeBf16 = bfloat;
++#else
++using GdnTapeBf16 = uint16_t;
++#endif
++struct GDNPackedTape {
++  GdnTapeBf16 inputs[SPLASH_GDN_NARROW_ROWS * GDN_PACKED_WIDTH];
++  GdnTapeBf16 kv[SPLASH_GDN_NARROW_ROWS * 6144];
++  float decay[SPLASH_GDN_NARROW_ROWS * 32];
++  GdnTapeBf16 beta[SPLASH_GDN_NARROW_ROWS * 32];
++};
++struct GDNDeferredTape {
++  GDNPackedTape packed;
++  // The committed path before this block, in path order. Its dense
++  // checkpoint stays read-only until another cell takes the next state.
++  GdnTapeBf16 carry[(SPLASH_GDN_CONVOLUTION_TAPS - 1) * 8192];
++  GdnTapeBf16 keys[16][SPLASH_GDN_NARROW_ROWS][128];
++  float decays[32][SPLASH_GDN_NARROW_ROWS];
++  float innovations[32][SPLASH_GDN_NARROW_ROWS][128];
++};
++
++static_assert(sizeof(GDNPackedTape) == 300544 && sizeof(GDNDeferredTape) == 514560,
++              "packed GDN tape layout differs between host and Metal");
++
+ // One layer's tape, a multiple of 16 bytes.
+ inline constexpr uint64_t gdn_tape_layer_bytes(uint32_t conv_dim,
+                                                uint32_t kv_width,
+                                                uint32_t value_heads) {
++#if AEON4_DEFER_GDN
++  if (conv_dim == 8192 && kv_width == 6144 && value_heads == 32)
++    return sizeof(GDNDeferredTape);
++#endif
+   return (gdn_tape_beta_offset(conv_dim, kv_width, value_heads) +
+           uint64_t(SPLASH_TARGET_VERIFY_ROWS) * value_heads * 2 + 15) /
+          16 * 16;
+@@ -142,15 +181,22 @@
+ // the _sg16 kernels (GDN::decodeSimdgroups); and of a fold's (GDN::addFold).
+ #define SPLASH_GDN_DECODE_SIMDGROUPS 8u
+ 
++// Output layout in flags; the pending layout belongs to each input lane,
++// not to the current step. The low 16 bits remain the verify tree mask.
++#define GDN_PACKED_OUTPUT 4u
++#define GDN_DEFER_OUTPUT 8u
++#define GDN_PENDING_PACKED (1u << SPLASH_TARGET_VERIFY_ROWS)
++#define GDN_PENDING_REPLAY_SHIFT (SPLASH_TARGET_VERIFY_ROWS + 1u)
+ struct GDNDecodeBatchParams {
+-  uint32_t flags; // As in GDNGatePrefillParams.
++  uint32_t flags; // GDNGatePrefillParams plus the output layout.
+   uint32_t layer;
+   uint64_t conv_layer_bytes;
+   uint64_t recurrent_layer_bytes;
+   uint64_t convolution_state_bytes;
+   // Per lane, the path of rows of the previous step the lane accepted and
+   // its state does not hold yet: a row mask (metal/abi/VerifyTree.h), none
+-  // after a prefill.
++  // after a prefill. Above it, GDN_PENDING_PACKED and then the number
++  // of innovations to replay before folding that path.
+   uint32_t pending_path[SPLASH_MAXIMUM_BATCH_WIDTH];
+ };
+ 
+@@ -169,7 +215,7 @@
+   uint64_t convolution_state_bytes;
+   uint64_t codes_layer_bytes;
+   uint32_t rows;
+-  uint32_t padding;
++  uint32_t packed;
+ };
+ 
+ static_assert(sizeof(GDNFoldParams) == 40,
+--- a/runtime/metal/abi/Gguf.h
++++ b/runtime/metal/abi/Gguf.h
+@@ -52,13 +52,14 @@
+ // (GGUF_CONSTANT_DECODE_EPILOGUE of its pipeline: gguf_decode_<format>_m<rows>,
+ // gguf_decode_sg_<format>_l<lanes>): bf16 of the sum, of the sum plus the
+ // residual, or of its bf16 value times silu of the gate, or the sum itself in
+-// fp32 rows (the logits). The function holds all four, which a function each
+-// would repeat the tile for: 29 KB a format and height of the staged tile,
+-// 12 KB a format and lane count of the register tile.
++// fp32 rows (the logits). The af8g64 register tile can also mix its four
++// streams into bf16 rows. A separate function per epilogue would repeat
++// the whole projection tile.
+ #define GGUF_DECODE_PLAIN 0u
+ #define GGUF_DECODE_RESIDUAL 1u
+ #define GGUF_DECODE_UP_WITH_GATE 2u
+ #define GGUF_DECODE_FLOAT32 3u
++#define GGUF_DECODE_HYPER_MIX 4u
+ // Decode tile of a PQ2_0 gate/up pair in one pass
+ // (LinearConfig::oneGateUpPass): one simdgroup staging the same
+ // GGUF_STAGED_COLUMNS columns of both tensors.
+@@ -104,6 +105,9 @@
+ // Apple9 register tile: four simdgroups of GGUF_REGISTER_COLUMNS columns.
+ #define GGUF_REGISTER_COLUMNS 16u
+ #define GGUF_REGISTER_THREADS (GGUF_TILE_COLUMNS / GGUF_REGISTER_COLUMNS * 32u)
++// One simdgroup per stream. The gates fit in the af8g64 coefficient storage
++// for this many Table16 tiles.
++#define GGUF_REGISTER_MIX_LANES 2u
+ // Column tile (kernels/common/gguf_column_tile.h): a GEMV of at most
+ // GGUF_COLUMN_ROWS live rows in registers, which the MoE expert tiles run for
+ // an expert's only tile of that many rows and ops::Linear for a decode step of
+@@ -276,9 +280,9 @@
+ struct GgufDecodeParams {
+   uint32_t input_size;  // K
+   uint32_t splits;      // K partitions; 1 = no cross-threadgroup reduction
+-  uint32_t out_stride;  // columns of a destination row
++  uint32_t out_stride;  // columns of a destination row, or of all streams before a register mix
+   uint32_t out_offset;  // first destination column of the tensor
+-  uint32_t spread;      // staged tile: 1 = each column tile starts its K walk at its own step, 0 = lockstep
++  uint32_t spread;      // staged: 1 = spread the K walk, 0 = lockstep; register HyperMix: live rows
+ };
+ static_assert(sizeof(GgufDecodeParams) == 20, "GGUF decode parameters are 20 bytes on both sides");
+ 
+--- a/runtime/metal/kernels/common/gdn_decode.h
++++ b/runtime/metal/kernels/common/gdn_decode.h
+@@ -91,19 +91,35 @@
+   device bfloat *kv;
+   device float *decay;
+   device bfloat *beta;
++  uint input_width;
+ };
+ 
+ template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim>
+-inline GdnTape gdn_tape(device uchar *tape, ulong offset) {
++inline GdnTape gdn_tape(device uchar *tape, ulong offset, bool packed) {
+   constexpr uint KvWidth = (KeyHeads + ValueHeads) * HeadDim;
+   device uchar *layer = tape + offset;
++  if constexpr (ValueHeads == 32) {
++    if (packed) {
++      device GDNPackedTape *rows = reinterpret_cast<device GDNPackedTape *>(layer);
++      return {rows->inputs, rows->kv, rows->decay, rows->beta, GDN_PACKED_WIDTH};
++    }
++  }
+   return {reinterpret_cast<device bfloat *>(layer),
+           reinterpret_cast<device bfloat *>(layer + gdn_tape_kv_offset(ConvDim)),
+           reinterpret_cast<device float *>(layer + gdn_tape_decay_offset(ConvDim, KvWidth)),
+           reinterpret_cast<device bfloat *>(
+-              layer + gdn_tape_beta_offset(ConvDim, KvWidth, ValueHeads))};
++              layer + gdn_tape_beta_offset(ConvDim, KvWidth, ValueHeads)), ConvDim};
+ }
+ 
++// At most one of read and write may be set. A replay stages each previous
++// key once for the 128 state rows of this value head.
++struct GdnReplay {
++  device const GDNDeferredTape *read;
++  device GDNDeferredTape *write;
++  threadgroup bfloat *keys;
++  uint count;
++};
++
+ // Tape row `row`, one value head's k, v and gates of it, to row `token` of
+ // threadgroup memory: one simdgroup per row, channels 32g + lane.
+ template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint Rows>
+@@ -147,7 +163,7 @@
+ inline void gdn_decode_prologue(
+     device const bfloat *packed, device const bfloat *conv_weights,
+     GdnConvHistory history, uint pending_path, device bfloat *conv_state_out,
+-    GdnTape pending_tape, GdnTape step_tape, device const SplashTreeRow *tree,
++    GdnTape pending_tape, GdnTape step_tape, GdnReplay replay, device const SplashTreeRow *tree,
+     uint rows, device const float *a_scale, device const bfloat *dt_bias,
+     threadgroup GdnDecodeShared<HeadDim, Rows> &shared, uint value_head, uint lane,
+     uint simd_group) {
+@@ -190,9 +206,21 @@
+   for (uint pass = 0; pass < Passes; ++pass) {
+     const uint token = simd_group + pass * Simdgroups;
+     // Pending row `token` is the pending path's row at that depth.
+-    if (token < uint(popcount(pending_path)))
++    if (token < uint(popcount(pending_path))) {
+       gdn_load_pending<KeyHeads, ValueHeads, HeadDim, Rows>(
+           pending_tape, shared.pending, token, splash_path_row(pending_path, token), value_head, lane);
++      if (replay.write) {
++        // The same threads that loaded these fields, in accepted path order.
++        if (shared_writer)
++          for (uint g = 0; g < Groups; ++g)
++            replay.write->keys[key_head][token][32 * g + lane] = shared.pending.keys[token * HeadDim + 32 * g + lane];
++        if (!lane)
++          replay.write->decays[value_head][token] = shared.pending.decay[token];
++      }
++    }
++    if (token < replay.count)
++      for (uint g = 0; g < Groups; ++g)
++        replay.keys[token * HeadDim + 32 * g + lane] = replay.read->keys[key_head][token][32 * g + lane];
+ 
+     // A simdgroup past the block's rows computes the block's last row again
+     // and writes none of it: it reads no packed row of the next block's, or
+@@ -240,16 +268,16 @@
+       if (writes) {
+         shared.queries[token * HeadDim + dim] = query;
+         shared.keys[token * HeadDim + dim] = key;
+-        step_tape.inputs[token * ConvDim + v_channel + 32 * g] =
+-            inputs[v_channel + 32 * g];
++        if (step_tape.input_width == ConvDim) {
++          step_tape.inputs[token * ConvDim + v_channel + 32 * g] = inputs[v_channel + 32 * g];
++          if (shared_writer) {
++            step_tape.inputs[token * ConvDim + q_channel + 32 * g] = inputs[q_channel + 32 * g];
++            step_tape.inputs[token * ConvDim + k_channel + 32 * g] = inputs[k_channel + 32 * g];
++          }
++        }
+         step_tape.kv[token * KvWidth + v_column + 32 * g] = v[g];
+-        if (shared_writer) {
+-          step_tape.inputs[token * ConvDim + q_channel + 32 * g] =
+-              inputs[q_channel + 32 * g];
+-          step_tape.inputs[token * ConvDim + k_channel + 32 * g] =
+-              inputs[k_channel + 32 * g];
++        if (shared_writer)
+           step_tape.kv[token * KvWidth + k_column + 32 * g] = key;
+-        }
+       }
+     }
+     if (lane == 0 && writes) {
+@@ -333,24 +361,36 @@
+ // functions beside it: a lane's rows take the same bits from every kernel that
+ // folds or reads them.
+ template <uint Steps>
+-inline void gdn_advance_row(thread float2 (&state)[Steps], threadgroup const bfloat *key, float value, float decay,
+-                            float beta) {
++inline void gdn_apply_delta(thread float2 (&state)[Steps], threadgroup const bfloat *key, float decay,
++                            float delta) {
+ #pragma clang fp reassociate(off)
+-  const float delta = fma(-decay, gdn_row_product(state, key), value) * beta;
+   for (uint step = 0; step < Steps; ++step)
+     state[step] = fma(state[step], decay, gdn_row_pair<Steps>(key, step) * delta);
+ }
+ 
++template <uint Steps>
++inline float gdn_advance_row(thread float2 (&state)[Steps], threadgroup const bfloat *key, float value, float decay,
++                             float beta) {
++#pragma clang fp reassociate(off)
++  const float delta = fma(-decay, gdn_row_product(state, key), value) * beta;
++  gdn_apply_delta(state, key, decay, delta);
++  return delta;
++}
++
+ // Folds the first `rows` rows of `pending` into the Steps pairs that a lane
+ // holds of state row `value_dim`: the same arithmetic wherever a lane's rows are
+ // folded, a step's pending ones or a fold's alone.
+ template <uint Steps, uint HeadDim, uint Rows>
+ inline void gdn_fold_rows(thread float2 (&state)[Steps], threadgroup const GdnPendingShared<HeadDim, Rows> &pending,
+-                          uint rows, uint value_dim, sgmatrix::Lane at) {
+-  for (uint token = 0; token < rows; ++token)
+-    gdn_advance_row(state, pending.keys + token * HeadDim + gdn_first_column<Steps>(at),
+-                    float(pending.values[token * HeadDim + value_dim]), pending.decay[token],
+-                    float(pending.beta[token]));
++                          uint rows, uint value_dim, sgmatrix::Lane at, device GDNDeferredTape *record = nullptr,
++                          uint value_head = 0) {
++  for (uint token = 0; token < rows; ++token) {
++    const float delta = gdn_advance_row(state, pending.keys + token * HeadDim + gdn_first_column<Steps>(at),
++                                        float(pending.values[token * HeadDim + value_dim]), pending.decay[token],
++                                        float(pending.beta[token]));
++    if (record && at.fn == 0)
++      record->innovations[value_head][token][value_dim] = delta;
++  }
+ }
+ 
+ // The outputs of a chain of up to kGdnDirectRead rows at a lane's state row,
+@@ -411,7 +451,7 @@
+ // element: float, or bfloat, widened as it is loaded and rounded to nearest
+ // even as it is stored; the arithmetic is fp32 with either.
+ template <uint HeadDim, uint Rows, class State, uint Simdgroups>
+-inline void gdn_decode_scan(device const State *state_in, device State *state_out,
++inline void gdn_decode_scan(device const State *state_in, device State *state_out, GdnReplay replay,
+                             threadgroup GdnDecodeShared<HeadDim, Rows> &shared, uint pending, uint rows, bool direct,
+                             uint value_head, uint lane, uint simd_group) {
+   constexpr uint Steps = HeadDim / 8, Batches = Steps / Simdgroups;
+@@ -426,9 +466,16 @@
+     float2 state[Steps];
+     for (uint step = 0; step < Steps; ++step)
+       state[step] = float2(*reinterpret_cast<device const vec<State, 2> *>(state_in + first(batch) + 8 * step));
+-    gdn_fold_rows(state, shared.pending, pending, value_dim(batch), at);
+-    for (uint step = 0; step < Steps; ++step)
+-      *reinterpret_cast<device vec<State, 2> *>(state_out + first(batch) + 8 * step) = vec<State, 2>(state[step]);
++    // Reproduce the rounded products and fused updates in token order.
++    // The dot products were already done on the accepted path, not on
++    // speculative outputs of the tree.
++    for (uint token = 0; token < replay.count; ++token)
++      gdn_apply_delta(state, replay.keys + token * HeadDim + at.fn, replay.read->decays[value_head][token],
++                      replay.read->innovations[value_head][token][value_dim(batch)]);
++    gdn_fold_rows(state, shared.pending, pending, value_dim(batch), at, replay.write, value_head);
++    if (!replay.write)
++      for (uint step = 0; step < Steps; ++step)
++        *reinterpret_cast<device vec<State, 2> *>(state_out + first(batch) + 8 * step) = vec<State, 2>(state[step]);
+     if (direct)
+       gdn_read_chain(state, shared, rows, value_dim(batch), at);
+     else if (rows > 8)
+@@ -554,9 +601,8 @@
+ }
+ 
+ // Grid {value heads, lanes}, Simdgroups simdgroups a threadgroup. `lanes`
+-// holds four sets a lane (ops::GDN::addDecode): the state of the cell before
+-// the step, which it reads, and of the cell after it, which it writes, then
+-// those cells' tapes, the pending rows it folds in and its own rows.
++// holds the dense checkpoint and destination, then the pending and output
++// tapes. Deferral writes only the latter, leaving the checkpoint immutable.
+ template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim,
+           uint PackedWidth, uint Rows, class Table, class W, class State, uint Simdgroups>
+ inline void gdn_decode_batch_phase(
+@@ -567,7 +613,7 @@
+     device const SplashTreeRow *tree,
+     device const SplashLaneRows *lane_rows, constant GDNDecodeBatchParams &params,
+     uint2 group, uint lane, uint simd_group,
+-    threadgroup GdnDecodeShared<HeadDim, Rows> &shared,
++    threadgroup GdnDecodeShared<HeadDim, Rows> &shared, threadgroup bfloat *replay_keys,
+     device bfloat *table, device float *sums) {
+   constexpr uint ValueWidth = ValueHeads * HeadDim;
+   constexpr uint KvWidth = (KeyHeads + ValueHeads) * HeadDim;
+@@ -591,26 +637,40 @@
+       next + params.convolution_state_bytes +
+       ulong(params.layer) * params.recurrent_layer_bytes);
+ 
+-  const uint pending_path = params.pending_path[batch];
++  const uint descriptor = params.pending_path[batch];
++  const uint pending_path = descriptor & (GDN_PENDING_PACKED - 1);
+   const uint pending = popcount(pending_path);
+   const ulong tape_layer = ulong(params.layer) * gdn_tape_layer_bytes(ConvDim, KvWidth, ValueHeads);
+   const GdnTape pending_tape = gdn_tape<KeyHeads, ValueHeads, HeadDim, ConvDim>(
+-      splash_lane_buffer<uchar>(lanes, batch, 4, 2), tape_layer);
++      splash_lane_buffer<uchar>(lanes, batch, 4, 2), tape_layer, descriptor & GDN_PENDING_PACKED);
+   const GdnTape step_tape = gdn_tape<KeyHeads, ValueHeads, HeadDim, ConvDim>(
+-      splash_lane_buffer<uchar>(lanes, batch, 4, 3), tape_layer);
++      splash_lane_buffer<uchar>(lanes, batch, 4, 3), tape_layer, params.flags & GDN_PACKED_OUTPUT);
++  GdnReplay replay{};
++  if constexpr (AEON4_DEFER_GDN && ValueHeads == 32 && sizeof(State) == sizeof(float)) {
++    replay.count = descriptor >> GDN_PENDING_REPLAY_SHIFT;
++    if (replay.count) {
++      replay.read = reinterpret_cast<device const GDNDeferredTape *>(pending_tape.inputs);
++      replay.keys = replay_keys;
++      conv_state_in = replay.read->carry;
++    }
++    if (params.flags & GDN_DEFER_OUTPUT) {
++      replay.write = reinterpret_cast<device GDNDeferredTape *>(step_tape.inputs);
++      conv_state_out = replay.write->carry;
++    }
++  }
+   const GdnConvHistory history =
+-      gdn_conv_history(conv_state_in, pending_tape.inputs, ConvDim, ConvDim, pending, pending_path);
++      gdn_conv_history(conv_state_in, pending_tape.inputs, ConvDim, pending_tape.input_width, pending, pending_path);
+ 
+   device bfloat *lane_hidden = gdn_hidden + ulong(first_row) * ValueWidth;
+   gdn_decode_prologue<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, Simdgroups>(
+-      packed, conv_weights, history, pending_path, conv_state_out, pending_tape, step_tape, tree,
++      packed, conv_weights, history, pending_path, conv_state_out, pending_tape, step_tape, replay, tree,
+       rows, a_scale, dt_bias, shared, group.x, lane, simd_group);
+   threadgroup_barrier(mem_flags::mem_threadgroup);
+   const bool direct = rows <= kGdnDirectRead && gdn_decode_chain(shared, rows, lane);
+   if (!direct)
+     gdn_decode_transform<HeadDim, Rows, Simdgroups>(shared, rows, lane, simd_group);
+-  gdn_decode_scan<HeadDim, Rows, State, Simdgroups>(state_in, state_out, shared, pending, rows, direct, group.x, lane,
+-                                                    simd_group);
++  gdn_decode_scan<HeadDim, Rows, State, Simdgroups>(state_in, state_out, replay, shared, pending, rows, direct,
++                                                    group.x, lane, simd_group);
+   threadgroup_barrier(mem_flags::mem_threadgroup);
+   // The gate and the table need no barrier past here: a simdgroup's rows
+   // past the block's are done.
+@@ -658,10 +718,12 @@
+ #define GDN_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, table, sums, Layout, W, State, \
+                         Simdgroups) \
+     threadgroup GdnDecodeShared<HeadDim, Rows> shared; \
++    threadgroup bfloat replay_keys[AEON4_DEFER_GDN && ValueHeads == 32 && sizeof(State) == sizeof(float) \
++                                      ? SPLASH_GDN_NARROW_ROWS * HeadDim : 1]; \
+     gdn_decode_batch_phase<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, Layout, W, State, \
+                            Simdgroups>( \
+         packed, conv_weights, lanes, a_scale, dt_bias, gdn_norm_weight, gdn_hidden, tree, lane_rows, params, \
+-        group, lane, simd_group, shared, table, sums);
++        group, lane, simd_group, shared, replay_keys, table, sums);
+ // Entries without a table pass null pointers, which skip the write; their Layout only completes the template.
+ #define GDN_DECODE_KERNEL(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, W, State, Simdgroups) \
+   kernel void Name(GDN_DECODE_BUFFERS(W), \
+--- a/runtime/metal/kernels/decode/gdn.metal
++++ b/runtime/metal/kernels/decode/gdn.metal
+@@ -28,7 +28,7 @@
+     return;
+   const uint value_head = group.x, layer = group.y;
+   const GdnTape step = gdn_tape<KeyHeads, ValueHeads, HeadDim, ConvDim>(
+-      tape, ulong(layer) * gdn_tape_layer_bytes(ConvDim, KvWidth, ValueHeads));
++      tape, ulong(layer) * gdn_tape_layer_bytes(ConvDim, KvWidth, ValueHeads), params.packed != 0);
+   for (uint token = simd_group; token < rows; token += kDecodeSimdgroups)
+     gdn_load_pending<KeyHeads, ValueHeads, HeadDim, SPLASH_TARGET_VERIFY_ROWS>(
+         step, pending, token, splash_path_row(path, token), value_head, lane);
+@@ -37,7 +37,7 @@
+   if (simd_group < SPLASH_GDN_CONVOLUTION_TAPS - 1) {
+     const GdnConvHistory history = gdn_conv_history(
+         reinterpret_cast<device const bfloat *>(state + ulong(layer) * params.conv_layer_bytes), step.inputs,
+-        ConvDim, ConvDim, rows, path);
++        ConvDim, step.input_width, rows, path);
+     device bfloat *carried =
+         reinterpret_cast<device bfloat *>(fold + ulong(layer) * params.conv_layer_bytes) +
+         simd_group * ConvDim;
+--- a/runtime/metal/kernels/decode/linear_gguf_sgmatrix.metal
++++ b/runtime/metal/kernels/decode/linear_gguf_sgmatrix.metal
+@@ -15,8 +15,8 @@
+ //   -160 * sum instead (the operand being 160 + code - zero), the table's
+ //   seed of 16 inputs for 16-input scales, and Q2_K's min per 16 inputs adds
+ //   b * seed with b = m / -160;
+-// - coefficients decoded once per simdgroup and coefficient group into
+-//   threadgroup memory;
++// - coefficients decoded once per simdgroup and coefficient group, shared
++//   by lane shuffles for affine 4/8-bit g64 and via threadgroup memory otherwise;
+ // - L request lanes per threadgroup share the weight operands and coefficients;
+ //   each lane's chains and epilogue run as with L = 1, so its result does not
+ //   depend on the batch width.
+@@ -170,9 +170,14 @@
+   const uint u0 = tg.y * units / splits, u1 = (tg.y + 1) * units / splits;
+   const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+   const uint fm = l.fm, fn = l.fn, c = fn / 2;
+-  const uint base = tg.x * GGUF_TILE_COLUMNS + sg * GGUF_REGISTER_COLUMNS, plane_tile = base / QUANT_TILE_ROWS,
+-             plane_row = base % QUANT_TILE_ROWS;
+-  constexpr uint NC = GGUF_REGISTER_COLUMNS;
++  constexpr uint NC = GGUF_REGISTER_COLUMNS, Streams = HYPER_CONNECTION_MAXIMUM_STREAMS;
++  static_assert(Streams * NC == GGUF_TILE_COLUMNS && QUANT_TILE_ROWS % NC == 0,
++                "one register strip per stream, each inside one plane tile");
++  constexpr bool CanMix = F::Id == GGUF_FMT_AF8G64 && L <= GGUF_REGISTER_MIX_LANES;
++  const bool mix = CanMix && epilogue == GGUF_DECODE_HYPER_MIX;
++  const uint hidden = p.out_stride / Streams;
++  const uint base = mix ? tg.x * NC + sg * hidden : tg.x * GGUF_TILE_COLUMNS + sg * NC;
++  const uint plane_tile = base / QUANT_TILE_ROWS, plane_row = base % QUANT_TILE_ROWS;
+   threadgroup C *cu = coefs + sg * NC * S::J;
+ 
+   // Weight streams: lane c reads chunk c of each group; a span's two groups
+@@ -203,24 +208,24 @@
+   for (uint r = 0; r < L; ++r) acc[r][0] = acc[r][1] = float2(0);
+   load(cur);
+   for (uint u = u0; u < u1; ++u) {
+-    // This unit's coefficients for the simdgroup's NC columns, each decoded
+-    // once. Every source load is issued before the first decode waits for one,
+-    // which takes up to 8% off the zero-point formats of 16-input scales (16
+-    // coefficients per column and unit).
+-    constexpr uint I = (NC * S::J + 31) / 32;
+-    CoefSource<F> src[I];
++    constexpr bool Direct = F::Id == GGUF_FMT_AF4G64 || F::Id == GGUF_FMT_AF8G64;
++    if constexpr (!Direct) {
++      // Issue every source load before the first decode waits for one.
++      constexpr uint I = (NC * S::J + 31) / 32;
++      CoefSource<F> src[I];
+ #pragma unroll
+-    for (uint i = 0; i < I; ++i) {
+-      const uint e = lane + 32 * i;
+-      if (e < NC * S::J) src[i] = coefficient_source<F>(w0, w1, meta, plane_tile, groups, plane_row + e % NC, u, e / NC);
+-    }
+-    simdgroup_barrier(mem_flags::mem_threadgroup);
++      for (uint i = 0; i < I; ++i) {
++        const uint e = lane + 32 * i;
++        if (e < NC * S::J) src[i] = coefficient_source<F>(w0, w1, meta, plane_tile, groups, plane_row + e % NC, u, e / NC);
++      }
++      simdgroup_barrier(mem_flags::mem_threadgroup);
+ #pragma unroll
+-    for (uint i = 0; i < I; ++i) {
+-      const uint e = lane + 32 * i;
+-      if (e < NC * S::J) cu[e] = coefficient<F>(src[i], u, e / NC);
++      for (uint i = 0; i < I; ++i) {
++        const uint e = lane + 32 * i;
++        if (e < NC * S::J) cu[e] = coefficient<F>(src[i], u, e / NC);
++      }
++      simdgroup_barrier(mem_flags::mem_threadgroup);
+     }
+-    simdgroup_barrier(mem_flags::mem_threadgroup);
+ #pragma unroll
+     for (uint us = 0; us < S::UnitSpans; ++us) {
+       const bool more = us + 1 < S::UnitSpans || u + 1 < u1;
+@@ -230,7 +235,17 @@
+         p1[nf] += 2 * QUANT_TILE_ROWS * F::P1;
+       }
+       if (more) load(nxt);
++      C spanCoef[2];
++      if constexpr (Direct) {
++        // The four lanes of a column read the same packed scale/bias pair. Keep it across both 32-input chains.
++        static_assert(S::CPG == 2 && S::CG == 1 && F::MetaGroups == 2);
+ #pragma unroll
++        for (uint nf = 0; nf < 2; ++nf) {
++          const auto src = coefficient_source<F>(w0, w1, meta, plane_tile, groups, plane_row + nf * 8 + fm, u, us);
++          spanCoef[nf] = coefficient<F>(src, u, us);
++        }
++      }
++#pragma unroll
+       for (uint q = 0; q < 2; ++q) {
+         bfloat2 a[2][4];
+         C cs[S::CG][2];
+@@ -238,8 +253,12 @@
+         for (uint nf = 0; nf < 2; ++nf) {
+ #pragma unroll
+           for (uint f = 0; f < 4; ++f) a[nf][f] = operand<F>(cur[nf][q], f, lut);
++          if constexpr (Direct) {
++            cs[0][nf] = spanCoef[nf];
++          } else {
+ #pragma unroll
+-          for (uint h = 0; h < S::CG; ++h) cs[h][nf] = cu[((us * 2 + q) * S::CG + h) / S::CPG * NC + nf * 8 + fm];
++            for (uint h = 0; h < S::CG; ++h) cs[h][nf] = cu[((us * 2 + q) * S::CG + h) / S::CPG * NC + nf * 8 + fm];
++          }
+         }
+         // Whether this 32-input group of the table closes a term's inputs, a coefficient group or its span.
+         const bool closes = ((us * 2 + q) * S::CG + S::CG) % S::MinChains == 0;
+@@ -286,6 +305,36 @@
+ #pragma unroll
+         for (uint nf = 0; nf < 2; ++nf) cur[nf][0] = nxt[nf][0], cur[nf][1] = nxt[nf][1];
+       }
++    }
++  }
++  if constexpr (CanMix) {
++    if (mix) {
++      // Each simdgroup replaces only its own coefficients with the bf16
++      // gates its ordinary projection would store. The four strips then
++      // meet once, before the threads average the streams in order.
++      constexpr uint GateStride = NC * S::J * sizeof(C) / sizeof(bfloat);
++      static_assert(L * GGUF_TABLE16_ROWS * NC <= GateStride, "gates fit in the simdgroup's coefficients");
++      threadgroup bfloat *gates = reinterpret_cast<threadgroup bfloat *>(coefs);
++      simdgroup_barrier(mem_flags::mem_threadgroup);
++#pragma unroll
++      for (uint r = 0; r < L; ++r)
++#pragma unroll
++        for (uint nf = 0; nf < 2; ++nf) {
++          const uint at = sg * GateStride + (r * GGUF_TABLE16_ROWS + fn) * NC + nf * 8 + fm;
++          gates[at] = bfloat(acc[r][nf].x);
++          gates[at + NC] = bfloat(acc[r][nf].y);
++        }
++      threadgroup_barrier(mem_flags::mem_threadgroup);
++      const uint rows = p.spread;  // register mix: only the input table has padding
++      for (uint i = tid; i < rows * NC; i += GGUF_REGISTER_THREADS) {
++        const uint row = i / NC, column = tg.x * NC + i % NC;
++        device const bfloat *normalized = aux + ulong(row) * p.out_stride + column;
++        float sum = 0.0f;
++        for (uint s = 0; s < Streams; ++s)
++          sum = hyper_mix_accum(sum, float(normalized[s * hidden]), float(gates[s * GateStride + i]));
++        out[ulong(row) * hidden + column] = hyper_mix_finish(sum);
++      }
++      return;
+     }
+   }
+   if (splits > 1) {
+--- a/runtime/model/Qwen4ExpTarget.cpp
++++ b/runtime/model/Qwen4ExpTarget.cpp
+@@ -269,8 +269,11 @@
+     if (!step.decode && !step.singleStep)
+       steps_.addPrefillStage(step.graph, h, rows * geometry_.pleHeads(), std::move(step.readAhead));
+     addPleGather(step.graph, h, rows * geometry_.pleHeads());
+-    linear.addProjection(step.graph, h.pleRows, ple.key, h.gate, rows, b.linearScratch);
+-    linear.addProjection(step.graph, h.pleRows, ple.value, h.pleValue, rows, b.linearScratch);
++    const ops::PreparedInput pleInput = linear.add(
++        step.graph, {.input = h.pleRows, .output = h.gate, .scratch = b.linearScratch}, ple.key,
++        linear.plan(ple.key, rows));
++    linear.add(step.graph, {.input = h.pleRows, .output = h.pleValue, .scratch = b.linearScratch, .prepared = pleInput},
++               ple.value, linear.plan(ple.value, rows));
+     ops::NgramEmbedding::addGate(step.graph, h.gate, h.pleValue, h.streams, ple.keyNorm, ple.queryNorm,
+                                  ple.convolutionNorm, h.pleGated, h.pleConvolution, ps, rows);
+     // Every sequence's rows after its history, the start of its auxiliary
+--- a/runtime/model/QwenState.cpp
++++ b/runtime/model/QwenState.cpp
+@@ -394,6 +394,18 @@
+   return assigned.cells.gdn[assigned.metadata.activeParity ^ 1]->buffers();
+ }
+ 
++const GdnParityBuffers &QwenStateStorage::currentStep(uint32_t index) const {
++  const Lane &assigned = lane(index);
++  requireAssigned(assigned);
++  return assigned.cells.gdn[assigned.metadata.tapeParity]->buffers();
++}
++
++const GdnParityBuffers &QwenStateStorage::nextStep(uint32_t index) const {
++  const Lane &assigned = lane(index);
++  requireAssigned(assigned);
++  return assigned.cells.gdn[assigned.metadata.tapeParity ^ 1]->buffers();
++}
++
+ const std::vector<DFlashDraftRingLayer> &
+ QwenStateStorage::draft(uint32_t index) const {
+   const Lane &assigned = lane(index);
+@@ -422,7 +434,7 @@
+       !admission)
+     return admission;
+   current.cells = std::move(buffers);
+-  current.metadata = {requestId, 0, {}, 0};
++  current.metadata = {.requestId = requestId};
+   return {};
+ }
+ 
+@@ -561,15 +573,15 @@
+   Lane &current = lane(index);
+   requireCommitted(current);
+   current.metadata.activeParity ^= 1;
++  current.metadata.tapeParity = current.metadata.activeParity;
+ }
+ 
+-void QwenStateStorage::swapDecodeParity(uint32_t index, uint32_t path) {
++void QwenStateStorage::swapDecodeParity(uint32_t index, uint32_t path, ops::GdnTapeState tape) {
+   Lane &current = lane(index);
+   requireAssigned(current);
+   if (!(path & 1) || path >> ExecutionLimits::targetVerifyRows)
+     throw std::invalid_argument("a decode step accepts a path of its rows from its anchor's");
+-  current.metadata.activeParity ^= 1;
+-  current.metadata.pendingPath = path;
++  current.metadata.commitDecode(path, tape);
+ }
+ 
+ std::shared_ptr<const QwenCompositeState>
+--- a/runtime/model/QwenState.hpp
++++ b/runtime/model/QwenState.hpp
+@@ -108,12 +108,21 @@
+   uint64_t requestId = 0;
+   uint32_t activeParity = 0;
+   QwenLogicalLengths lengths;
+-  // The path of rows of the lane's last decode step it accepted, which its
+-  // current cell does not hold: they wait on that cell's tape for the lane's
+-  // next decode step (ops::GdnDecodeBuffers::pendingPaths). Zero after a
+-  // prefill step or a restore.
++  // A decode always advances its tape, but advances the dense checkpoint
++  // only on materialization. A failed or abandoned command changes neither.
++  // The tape holds the new pending path and, on a deferred step, the
++  // innovations and convolution carry of the path before it.
+   uint32_t pendingPath = 0;
++  uint32_t tapeParity = 0;
++  ops::GdnTapeState pendingTape{};
+ 
++  void commitDecode(uint32_t path, ops::GdnTapeState tape) noexcept {
++    if (!tape.deferredRows) activeParity ^= 1;
++    tapeParity ^= 1;
++    pendingPath = path;
++    pendingTape = tape;
++  }
++
+   [[nodiscard]] bool assigned() const noexcept { return requestId != 0; }
+ };
+ 
+@@ -271,12 +280,13 @@
+ 
+   [[nodiscard]] const QwenLaneMetadata &metadata(uint32_t lane) const;
+   // An assigned lane's buffers, read through the cells, the rings and the
+-  // window it holds: current() is the GDN cell its next transition reads,
+-  // next() the one that transition writes, draft() its draft rings and
+-  // window() their context window. swapParity() and swapDecodeParity()
+-  // exchange current and next.
++  // window it holds: current() is the dense checkpoint, next() the cell
++  // that can take a new checkpoint. PLE and QSA advance on every commit,
++  // even when the dense checkpoint stays put. They follow the decode tape.
+   [[nodiscard]] const GdnParityBuffers &current(uint32_t lane) const;
+   [[nodiscard]] const GdnParityBuffers &next(uint32_t lane) const;
++  [[nodiscard]] const GdnParityBuffers &currentStep(uint32_t lane) const;
++  [[nodiscard]] const GdnParityBuffers &nextStep(uint32_t lane) const;
+   [[nodiscard]] const std::vector<DFlashDraftRingLayer> &draft(uint32_t lane) const;
+   [[nodiscard]] const metal::MetalBuffer &window(uint32_t lane) const;
+ 
+@@ -334,15 +344,12 @@
+   // lacks.
+   [[nodiscard]] uint64_t startBytes() const noexcept;
+ 
+-  // Hot-path metadata operations; none performs a buffer copy. A step makes
+-  // next() current. swapParity: a prefill step's, which read the lane's
+-  // whole state (no pending rows) and holds its every row. swapDecodeParity:
+-  // a decode step's, which folded the pending path in and holds the state
+-  // before its own rows, whose accepted `path` (a row mask of its block, its
+-  // anchor's row first, metal/abi/VerifyTree.h) waits on that cell's tape.
++  // A prefill reads and commits a whole state. A decode commits its tape
++  // and either a dense checkpoint or a record relative to the old one.
++  // Neither operation copies buffers.
+   void updateLengths(uint32_t lane, QwenLogicalLengths lengths);
+   void swapParity(uint32_t lane);
+-  void swapDecodeParity(uint32_t lane, uint32_t path);
++  void swapDecodeParity(uint32_t lane, uint32_t path, ops::GdnTapeState tape = {});
+ 
+   // Stores committed state into a pooled or newly admitted cache slot while
+   // the lane retains its own cells; it throws for a lane with pending rows,
+--- a/runtime/model/QwenTarget.cpp
++++ b/runtime/model/QwenTarget.cpp
+@@ -147,14 +147,14 @@
+ bool QwenTarget::foldsState() const noexcept { return !geometry_.stateLayout.auxiliaryBytes; }
+ 
+ void QwenTarget::addStateFold(metal::CommandGraph &graph, QwenTargetFoldBuffers buffers, uint32_t rows,
+-                              const ops::StepRows &) const {
++                              const ops::StepRows &step) const {
+   if (!foldsState())
+     throw std::logic_error("a target that folds no state captures none in decode");
+   if (!geometry_.stateLayout.layers)
+     return;
+   ops::GDN::addFold(graph,
+                     {std::move(buffers.state), std::move(buffers.gdnTape), std::move(buffers.retainedRows),
+-                     std::move(buffers.fold)},
++                     std::move(buffers.fold), ops::gdnPackedStep(geometry_.gdnShape(), step)},
+                     geometry_.gdnShape(), geometry_.stateLayout.layers, rows, geometry_.stateLayout.strides(),
+                     geometry_.stateLayout.cachedRecurrentLayerBytes(), geometry_.stateLayout.cachedCodes);
+ }
+@@ -317,18 +317,30 @@
+   const QwenTargetPrefillBuffers &b = step.buffers;
+   const ops::Linear &linear = this->linear(step);
+   const uint32_t layer = step.gdnLayer++;
++  const ops::LinearPlan inputPlan = linear.plan(mixer.inputProjection, step.rows);
++  metal::MetalBuffer tapeRows;
++  if (step.decode && step.decode->gdnStepTape.packed) {
++    // Set 3 of the single lane is the output tape. Even a tile that
++    // stores a full 16-row fragment fits before the next layer.
++    static_assert(uint64_t{stepStorageRows(SPLASH_GDN_NARROW_ROWS)} * GDN_PACKED_WIDTH * 2 <=
++                  gdn_tape_layer_bytes(8192, 6144, 32));
++    const uint64_t stride = geometry_.stateLayout.tapeLayerBytes();
++    tapeRows = backend_.view(step.decode->gdnStates->at(3), layer * stride, stride);
++  }
++  const metal::MetalBuffer &packed = tapeRows ? tapeRows : b.gdnPacked;
+   linear.add(step.graph,
+-             {.input = b.normalized, .output = b.gdnPacked, .scratch = b.linearScratch,
++             {.input = b.normalized, .output = packed, .scratch = b.linearScratch,
+               .prepared = std::move(normalized)},
+-             mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
++             mixer.inputProjection, inputPlan);
+   const ops::LinearPlan outputPlan = linear.plan(
+       mixer.outputProjection, step.rows, output.residual ? ops::LinearEpilogue::Residual : ops::LinearEpilogue::None);
+   ops::PreparedInput hidden;
+   if (const QwenTargetDecodeBuffers *d = step.decode) {
+     hidden = ops::GDN::addDecode(
+         step.graph,
+-        {b.gdnPacked, mixer.convolutionWeights, d->gdnStates, d->gdnPendingPaths, b.laneRows, step.rows,
+-         d->step.laneCap, mixer.decay, mixer.timeBias, mixer.mixerNorm, b.gdnHidden, d->tree, b.linearScratch},
++        {packed, mixer.convolutionWeights, d->gdnStates, d->gdnPendingPaths, b.laneRows, step.rows,
++         d->step.laneCap, mixer.decay, mixer.timeBias, mixer.mixerNorm, b.gdnHidden, d->tree, b.linearScratch,
++         d->gdnPendingTapes, d->gdnStepTape},
+         geometry_.gdnShape(), layer, geometry_.stateLayout.strides(), mixer.outputHeadOrder, outputPlan.input(),
+         operators_.gdnDecodeSimdgroups(geometry_.gdnShape(), d->step.lanes));
+   } else {
+--- a/runtime/model/QwenTarget.hpp
++++ b/runtime/model/QwenTarget.hpp
+@@ -376,6 +376,8 @@
+   ops::StepRows step{};
+   ops::LaneTable gdnStates;
+   std::span<const uint32_t> gdnPendingPaths;
++  std::span<const ops::GdnTapeState> gdnPendingTapes;
++  ops::GdnTapeState gdnStepTape{};
+   metal::MetalBuffer tree;
+   metal::MetalBuffer capturedTargetHidden;
+   metal::MetalBuffer finalHidden;
+--- a/runtime/model/Runtime.cpp
++++ b/runtime/model/Runtime.cpp
+@@ -3198,6 +3198,16 @@
+     return choice;
+   }
+ 
++  // Encoding and successful completion see the same lane metadata. Any
++  // requested capture needs a dense output, even when acceptance ultimately
++  // falls short of its boundary. Auxiliary state follows the step tape.
++  ops::GdnTapeState stepTape(uint32_t stateLane, const ModelBatchItem &item, const ops::StepRows &step) const {
++    const QwenLaneMetadata &before = states.metadata(stateLane);
++    const auto &layout = geometry.target.stateLayout;
++    return ops::gdnStepTape(geometry.target.gdnShape(), layout.format, step, before.pendingTape,
++                            before.pendingPath, !item.stateCaptures.empty());
++  }
++
+   // A decode step's target forward: the prompt forward over the step's rows
+   // (QwenTarget::addPrefill with a decode chunk), each lane a sequence of the
+   // step's lane cap of rows at most, which the selector's layout places, its
+@@ -3218,25 +3228,31 @@
+     // Each lane's cells before and after the step, their states and tapes.
+     std::vector<MetalBuffer> current(lanes), next(lanes), currentTapes(lanes), nextTapes(lanes);
+     std::array<uint32_t, kLaneCount> paths{};
++    std::array<ops::GdnTapeState, kLaneCount> pendingTapes;
+     std::vector<QwenTargetPrefillSequence> sequences(lanes);
+     for (uint32_t lane = 0; lane < lanes; ++lane) {
+       Request &entry = laneEntry(entries, lane);
+       const LaneTables tables = laneTables(entry.stateLane);
+       current[lane] = states.current(entry.stateLane).stateBase;
+       next[lane] = states.next(entry.stateLane).stateBase;
+-      currentTapes[lane] = states.current(entry.stateLane).tape;
+-      nextTapes[lane] = states.next(entry.stateLane).tape;
+-      paths[lane] = states.metadata(entry.stateLane).pendingPath;
++      const GdnParityBuffers &source = states.currentStep(entry.stateLane);
++      currentTapes[lane] = source.tape;
++      nextTapes[lane] = states.nextStep(entry.stateLane).tape;
++      const QwenLaneMetadata &metadata = states.metadata(entry.stateLane);
++      paths[lane] = metadata.pendingPath;
++      pendingTapes[lane] = metadata.pendingTape;
+       sequences[lane] = {.lane = lane,
+                          .chunk = chunkParams(items[lane].logicalPosition, step.laneCap, items[lane].pageTable),
+                          .pageTables = tables.pages,
+                          .indexTable = tables.index,
+-                         .auxiliaryIn = states.current(entry.stateLane).auxiliary};
++                         .auxiliaryIn = source.auxiliary};
+     }
+     QwenTargetDecodeBuffers decode;
+     decode.step = step;
+     decode.gdnStates = ops::laneTable({current, next, currentTapes, nextTapes});
+     decode.gdnPendingPaths = std::span(paths).first(lanes);
++    decode.gdnPendingTapes = std::span(pendingTapes).first(lanes);
++    decode.gdnStepTape = stepTape(entries.front()->stateLane, items.front(), step);
+     decode.tree = decodeArena->batchSlice(DecodeTensor::TreeRows, lanes);
+     decode.capturedTargetHidden = decodeArena->all(DecodeTensor::CapturedTargetHidden);
+     decode.finalHidden = decodeArena->all(DecodeTensor::FinalHidden);
+@@ -3360,8 +3376,8 @@
+     buffers.indexLayerBytes = kvPages.indexLayerBytes();
+     for (uint32_t lane = 0; lane < width; ++lane) {
+       Request &entry = laneEntry(lanes, lane);
+-      buffers.auxiliaryIn.push_back(states.current(entry.stateLane).auxiliary);
+-      buffers.auxiliaryOut.push_back(states.next(entry.stateLane).auxiliary);
++      buffers.auxiliaryIn.push_back(states.currentStep(entry.stateLane).auxiliary);
++      buffers.auxiliaryOut.push_back(states.nextStep(entry.stateLane).auxiliary);
+       buffers.indexTables.push_back(laneTables(entry.stateLane).index);
+     }
+     targetModel->addStateCommit(graph, std::move(buffers), step);
+@@ -3410,8 +3426,8 @@
+                               {.retainedRows = decodeArena->get(lane, DecodeTensor::RetainedRows),
+                                .laneRows = decodeArena->get(lane, DecodeTensor::LaneLayout),
+                                .state = states.next(stateLane).stateBase,
+-                               .gdnTape = states.next(stateLane).tape,
+-                               .auxiliaryIn = states.current(stateLane).auxiliary,
++                               .gdnTape = states.nextStep(stateLane).tape,
++                               .auxiliaryIn = states.currentStep(stateLane).auxiliary,
+                                .position = position,
+                                .fold = fold.stateBase,
+                                .foldAuxiliary = fold.auxiliary},
+@@ -3616,7 +3632,8 @@
+                     targetTokens + (laneResult.retained - 1));
+ 
+       // The lane's next step folds the path of rows acceptance retained.
+-      states.swapDecodeParity(entry.stateLane, laneResult.retainedRows);
++      states.swapDecodeParity(entry.stateLane, laneResult.retainedRows,
++                              stepTape(entry.stateLane, items[lane], step));
+       const uint64_t nextLength =
+           items[lane].logicalPosition + laneResult.retained;
+       states.updateLengths(
+--- a/runtime/ops/GDN.cpp
++++ b/runtime/ops/GDN.cpp
+@@ -301,6 +301,19 @@
+                               state.convolutionStateBytes,
+                               {}};
+   const uint32_t rows = buffers.rows;
++  if (!buffers.pendingTapes.empty() && buffers.pendingTapes.size() != lanes)
++    throw std::invalid_argument("invalid GDN pending tape count");
++  if (buffers.stepTape.packed) {
++    const GdnTapeState before = buffers.pendingTapes.empty() ? GdnTapeState{} : buffers.pendingTapes.front();
++    const GdnTapeState allowed = gdnStepTape(shape, state.format, {lanes, rows, buffers.laneCap},
++                                             before, buffers.pendingPaths.front(), false);
++    if (!allowed.packed || (buffers.stepTape.deferredRows && buffers.stepTape.deferredRows != allowed.deferredRows))
++      throw std::invalid_argument("invalid GDN packed tape output");
++    params.flags |= GDN_PACKED_OUTPUT;
++    if (buffers.stepTape.deferredRows) params.flags |= GDN_DEFER_OUTPUT;
++  } else if (buffers.stepTape.deferredRows) {
++    throw std::invalid_argument("a deferred GDN output needs a packed tape");
++  }
+   requireBytes(buffers.packed, packedBytes(shape, rows), "GDN packed");
+   requireMixerWeights(shape, buffers.convolutionWeights, buffers.decayWeights, buffers.timeBias);
+   requireBytes(buffers.hidden, uint64_t{rows} * valueWidth(shape) * 2, "GDN hidden");
+@@ -314,7 +327,13 @@
+     if ((path && !(path & 1)) || path >> SPLASH_TARGET_VERIFY_ROWS)
+       throw std::invalid_argument("invalid GDN decode tape");
+     most = std::max(most, static_cast<uint32_t>(std::popcount(path)));
+-    params.pending_path[lane] = path;
++    const GdnTapeState tape = buffers.pendingTapes.empty() ? GdnTapeState{} : buffers.pendingTapes[lane];
++    if ((tape.packed && (!gdnPackedShape(shape) || path >> SPLASH_GDN_NARROW_ROWS)) ||
++        (tape.deferredRows && (!AEON4_DEFER_GDN || !tape.packed || !path ||
++                               state.format != GdnStateFormat::Float32 || tape.deferredRows > SPLASH_GDN_NARROW_ROWS)))
++      throw std::invalid_argument("invalid GDN pending tape layout");
++    params.pending_path[lane] = path | (tape.packed ? GDN_PENDING_PACKED : 0u) |
++                                (tape.deferredRows << GDN_PENDING_REPLAY_SHIFT);
+   }
+   // Each running lane's cells reach the end of layer `layer`'s state, and
+   // their tapes the end of its tape.
+@@ -325,6 +344,14 @@
+                     {cellBytes, "GDN next state"},
+                     {tapeBytes, "GDN pending tape"},
+                     {tapeBytes, "GDN step tape"}});
++  if (buffers.stepTape.packed) {
++    // The packed view starts exactly at this layer: its first byte
++    // intersects the tape prefix ending there but not the shorter prefix.
++    const auto &tape = (*buffers.states)[3];
++    const uint64_t start = uint64_t{layer} * gdnTapeLayerBytes(shape);
++    if (!buffers.packed.overlaps(tape, 1, start + 1) || buffers.packed.overlaps(tape, 1, start))
++      throw std::invalid_argument("GDN projection is not on its output tape");
++  }
+   metal::BufferList bindings{buffers.packed, buffers.convolutionWeights, buffers.decayWeights, buffers.timeBias,
+                              buffers.mixerNorm.buffer, buffers.hidden, buffers.tree, buffers.laneRows};
+   const bool prepare = input != LinearInput::Plain;
+@@ -356,6 +383,8 @@
+   if (!layers || !rows || rows > SPLASH_TARGET_VERIFY_ROWS || !state.valid() || codesLayerBytes < codes)
+     throw std::invalid_argument("invalid GDN fold geometry");
+   const CompiledGdn &kernel = compiledGdn(shape);
++  if (buffers.packed && (!gdnPackedShape(shape) || rows > SPLASH_GDN_NARROW_ROWS))
++    throw std::invalid_argument("invalid GDN packed fold");
+   requireBytes(buffers.tape, uint64_t{layers} * gdnTapeLayerBytes(shape), "GDN tape");
+   requireBytes(buffers.retainedRows, sizeof(uint32_t), "GDN retained rows");
+   requireBytes(buffers.state, stateBytes(shape, state, layers - 1), "GDN state");
+@@ -365,7 +394,7 @@
+                         state.convolutionStateBytes + uint64_t{layers - 1} * codesLayerBytes + codes),
+                "GDN folded state");
+   const GDNFoldParams params{state.convolutionLayerBytes, state.recurrentLayerBytes,
+-                             state.convolutionStateBytes, codesLayerBytes, rows, 0};
++                             state.convolutionStateBytes, codesLayerBytes, rows, buffers.packed};
+   graph.add(stateKernel(std::string(codesFolded ? "verify_gdn_fold" : "verify_gdn_fold_exact") +
+                             std::string(kernel.scanSuffix),
+                         state.format),
+--- a/runtime/ops/GDN.hpp
++++ b/runtime/ops/GDN.hpp
+@@ -7,6 +7,7 @@
+ #include "ops/Linear.hpp"
+ #include "ops/Normalization.hpp"
+ 
++#include <bit>
+ #include <cstdint>
+ #include <limits>
+ #include <span>
+@@ -133,14 +134,39 @@
+ // bytes apart.
+ [[nodiscard]] uint64_t gdnTapeLayerBytes(const GdnShape &shape) noexcept;
+ 
++// A decode tape follows the step that produced it, even when the next
++// batch has a different width or cap. Deferred rows precede the pending
++// path and already have their exact innovations.
++struct GdnTapeState final {
++  bool packed = false;
++  uint32_t deferredRows = 0;
++};
++
++[[nodiscard]] constexpr bool gdnPackedShape(GdnShape shape) noexcept {
++  return shape.keyHeads == 16 && shape.valueHeads == 32 && shape.headDimension == 128 &&
++         shape.convolutionDimension == 8192 && shape.packedWidth == GDN_PACKED_WIDTH;
++}
++
++[[nodiscard]] constexpr bool gdnPackedStep(GdnShape shape, StepRows step) noexcept {
++  return step.lanes == 1 && step.rows <= SPLASH_GDN_NARROW_ROWS && gdnPackedShape(shape);
++}
++
++// A capture folds this step's rows from a dense state. Likewise a step
++// reading innovations must materialize, never append a second record.
++[[nodiscard]] constexpr GdnTapeState gdnStepTape(GdnShape shape, GdnStateFormat format, StepRows step,
++                                                 GdnTapeState before, uint32_t path, bool requireDense) noexcept {
++  if (!gdnPackedStep(shape, step)) return {};
++  const uint32_t pending = std::popcount(path);
++  const bool defer = AEON4_DEFER_GDN && format == GdnStateFormat::Float32 && !requireDense &&
++                     !before.deferredRows && pending <= SPLASH_GDN_NARROW_ROWS;
++  return {true, defer ? pending : 0u};
++}
++
+ struct GdnDecodeBuffers final {
+   metal::MetalBuffer packed;
+   metal::MetalBuffer convolutionWeights;
+-  // Each lane's state cells, a table of four sets (laneTable): the state of
+-  // the cell before the step, which it reads, and of the cell after it,
+-  // which it writes, then the tapes of those cells, every layer's: the
+-  // pending rows of the cell before, and the cell after's, where the step
+-  // leaves its rows.
++  // Four sets per lane: dense checkpoint, dense destination, pending
++  // tape and output tape. Checkpoints and tapes rotate independently.
+   LaneTable states;
+   // Each lane's path of the previous step's rows it accepted, which its
+   // state does not hold yet: a row mask (metal/abi/VerifyTree.h, its
+@@ -166,6 +192,10 @@
+   // tokens.
+   metal::MetalBuffer tree;
+   LinearScratch linearScratch{};
++  // Empty for conventional tapes. A packed output starts at row zero of
++  // this layer's step tape; a deferred output leaves both states untouched.
++  std::span<const GdnTapeState> pendingTapes{};
++  GdnTapeState stepTape{};
+ };
+ 
+ // A lane's decode step to fold rows of alone (GDN::addFold): the state of
+@@ -179,6 +209,7 @@
+   metal::MetalBuffer tape;
+   metal::MetalBuffer retainedRows;
+   metal::MetalBuffer fold;
++  bool packed = false;
+ };
+ 
+ class GDN final {
+--- a/runtime/ops/KernelCalibration.hpp
++++ b/runtime/ops/KernelCalibration.hpp
+@@ -1021,8 +1021,11 @@
+ // from 9 to 24 rows on the M5 Pro (within its noise) and 0.09 less at 32, and
+ // on the M6 0.01 to 0.07 less from 10 to 12 rows and 0.05 to 0.29 from 16:
+ // past about four threadgroups a core a group of one row reads its stream's
+-// injection weights once a row and waits on them. Apple9 takes it unmeasured.
++// injection weights once a row and waits on them.
+ inline constexpr HyperNormCalibration kHyperNorm{.rowThreadgroupsPerCore = 4};
++// On larger Apple9 GPUs share the injection weights once a two-row grid
++// can fill every core. Keep a single row per group on narrower grids.
++inline constexpr HyperNormCalibration kApple9HyperNorm{.rowThreadgroupsPerCore = 2};
+ 
+ // ---- Message gates ------------------------------------------------------------
+ 
+@@ -1084,8 +1087,8 @@
+             kApple10FloatTile, kApple10DenseTile, attention, moe, kApple10Draft, kApple10Gdn, kHyperNorm,
+             kApple10MessageGate, device.memoryBytesPerSecond};
+   return {cores, lanes, kApple9Projection, cores <= kApple9SmallGpuCores ? kApple9SmallFloatTile : kApple9FloatTile,
+-          kApple9DenseTile, attention, moe, kApple10Draft, kApple9Gdn, kHyperNorm, kApple9MessageGate,
+-          device.memoryBytesPerSecond};
++          kApple9DenseTile, attention, moe, kApple10Draft, kApple9Gdn,
++          cores <= kApple9SmallGpuCores ? kHyperNorm : kApple9HyperNorm, kApple9MessageGate, device.memoryBytesPerSecond};
+ }
+ 
+ } // namespace splash::ops
+--- a/runtime/ops/Linear.cpp
++++ b/runtime/ops/Linear.cpp
+@@ -30,6 +30,14 @@
+     throw std::invalid_argument("invalid linear workload");
+ }
+ 
++// A plan made from a configuration alone knows neither the GPU nor the
++// weights. Check both before encoding, including before splitting off LoRA.
++void requireRegisterMix(const KernelCalibration &calibration, const LinearPlan &plan, const Projection &p) {
++  if (plan.workload().epilogue == LinearEpilogue::HyperMix && plan.configuration().tile == LinearTile::GgufRegister &&
++      (calibration.matmulLanes != MatmulLanes::Pairs || !Linear::takesHyperMix(plan, p)))
++    throw std::invalid_argument("the register mix takes one full af8g64 tensor on Apple9");
++}
++
+ // LinearScratch::rotated bytes of `rows` bf16 rows of `width` inputs, which
+ // also hold the int8 rows' byte per input and fp32 scale per rotation block
+ // (gguf_rotate_int8).
+@@ -327,6 +335,7 @@
+   if (p.planeInputs() && selection.tile != LinearTile::GgufPrefillInt8) selection = {.tile = LinearTile::GgufPrefill};
+   LinearPlan plan(w, selection, p.destination);
+   plan.rotated_ = static_cast<bool>(p.rotation);
++  requireRegisterMix(calibration_, plan, p);
+   if (const LinearConfig &config = plan.configuration(); taken_ && config.tile == LinearTile::GgufPrefillInt8)
+     Int8PathsTaken::mark(taken_->prefillTile);
+   else if (taken_ && config.decodeInt8)
+@@ -471,6 +480,7 @@
+ 
+ PreparedInput Linear::add(metal::CommandGraph &graph, LinearBuffers b, const Projection &p,
+                           const LinearPlan &selected, const Projection *gate) const {
++  requireRegisterMix(calibration_, selected, p);
+   if (!p.lora && !(gate && gate->lora)) return addPlan(graph, std::move(b), p, selected, gate);
+   if (gate) throw std::logic_error("updated gate and up projections require separate plans");
+   // The plan's sums in fp32, into its fp32 destination or the scratch's rows, which lora_tile turns into the
+--- a/runtime/ops/Linear.hpp
++++ b/runtime/ops/Linear.hpp
+@@ -607,11 +607,10 @@
+   // plan's bit for bit.
+   [[nodiscard]] static bool takesHyperLow(const LinearPlan &plan, const Projection &projection) noexcept;
+   // Whether a plain `plan` of `projection` takes the HyperMix epilogue: unsplit
+-  // from plain rows into bf16 on the column, matrix or prefill tile of a single
+-  // quantized segment of whole rows whose columns are
+-  // HYPER_CONNECTION_MAXIMUM_STREAMS streams of whole 64-column tiles. The
+-  // policy plans a HyperMix workload as it plans the plain one, so its gate
+-  // sums and stream average match the two dispatches bit for bit.
++  // into bf16 from one quantized segment of whole stream tiles. The column,
++  // matrix and prefill tiles read plain rows. Apple9's register tile reads
++  // Table16 for Qwen4-35B's af8g64 up projection at 3 to 16 rows. Each keeps
++  // the plain plan's gate sums and the separate mix's stream order.
+   [[nodiscard]] static bool takesHyperMix(const LinearPlan &plan, const Projection &projection) noexcept;
+   // The plan of a hyper-connection mix's up projection of `rows` rows with the
+   // stream average as its epilogue (HyperMix), where a tile takes it: the
+--- a/runtime/ops/LinearGguf.cpp
++++ b/runtime/ops/LinearGguf.cpp
+@@ -64,6 +64,13 @@
+   return columns;
+ }
+ 
++// Qwen4-35B's up projection: four strips of sixteen columns in each
++// register tile, one strip of the same hidden columns per stream.
++constexpr bool registerMixShape(LinearWorkload w) noexcept {
++  return w.matrix == LinearMatrix{2048 * HYPER_CONNECTION_MAXIMUM_STREAMS, 256} && w.rows > GGUF_COLUMN_ROWS &&
++         w.rows <= GGUF_REGISTER_MIX_LANES * GGUF_TABLE16_ROWS;
++}
++
+ // The kernel name suffix of an epilogue and the buffer it reads besides the
+ // input (the output for a plain projection, which reads none): 'r' adds the
+ // residual, 'g' multiplies silu(gate) from the gate scratch, 'l' (the
+@@ -81,6 +88,7 @@
+   graph.specialize({{GGUF_CONSTANT_DECODE_EPILOGUE, destination == FloatOutput::Float32 ? GGUF_DECODE_FLOAT32
+                                                     : suffix == 'r'                     ? GGUF_DECODE_RESIDUAL
+                                                     : suffix == 'g'                     ? GGUF_DECODE_UP_WITH_GATE
++                                                    : suffix == 'u'                     ? GGUF_DECODE_HYPER_MIX
+                                                                                         : GGUF_DECODE_PLAIN}});
+ }
+ const metal::MetalBuffer &epilogueInput(const LinearBuffers &b, LinearEpilogue epilogue) noexcept {
+@@ -250,11 +258,16 @@
+   if (workload_.epilogue == LinearEpilogue::HyperLow && c.tile != LinearTile::GgufColumn &&
+       c.tile != LinearTile::GgufMatrix)
+     throw std::invalid_argument("only the column and matrix block tiles run the hyper-connection low step");
+-  if (workload_.epilogue == LinearEpilogue::HyperMix &&
+-      ((c.tile != LinearTile::GgufColumn && c.tile != LinearTile::GgufMatrix && c.tile != LinearTile::GgufPrefill) ||
+-       c.splits != 1 || workload_.matrix.outputSize % (HYPER_CONNECTION_MAXIMUM_STREAMS * GGUF_TILE_COLUMNS)))
+-    throw std::invalid_argument(
+-        "only unsplit column, matrix and prefill block tiles of whole stream tiles run the hyper-connection mix");
++  if (workload_.epilogue == LinearEpilogue::HyperMix) {
++    if (c.tile == LinearTile::GgufRegister) {
++      if (c.splits != 1 || !registerMixShape(workload_))
++        throw std::invalid_argument("the register mix takes an unsplit 8192 x 256 projection at 3 to 16 rows");
++    } else if ((c.tile != LinearTile::GgufColumn && c.tile != LinearTile::GgufMatrix && c.tile != LinearTile::GgufPrefill) ||
++               c.splits != 1 || workload_.matrix.outputSize % (HYPER_CONNECTION_MAXIMUM_STREAMS * GGUF_TILE_COLUMNS)) {
++      throw std::invalid_argument(
++          "only unsplit column, matrix and prefill block tiles of whole stream tiles run the hyper-connection mix");
++    }
++  }
+   if (c.oneGateUpPass && ((c.tile != LinearTile::GgufStaged && c.tile != LinearTile::GgufColumn) ||
+                           workload_.rows > kMaximumPairRows || workload_.epilogue != LinearEpilogue::GateUp))
+     throw std::invalid_argument("only a staged or column block gate/up of up to 32 rows runs gate and up in one pass");
+@@ -763,9 +776,11 @@
+   }
+   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
+                           const metal::MetalBuffer &aux) {
++    // A mix still projects 64 columns per group, but reads normalized rows
++    // and writes hidden rows only up to the live count, not the table padding.
+     graph.add(std::string("gguf_decode_sg_") + s.name() + suffix,
+               {b.scratch.input, b.scratch.sums, s.plane0, s.plane1Slot(), s.meta, output, partials, counters, aux},
+-              GgufDecodeParams{k, config.splits, n, s.columnOffset, 0},
++              GgufDecodeParams{k, config.splits, n, s.columnOffset, epilogue == 'u' ? w.rows : 0},
+               {s.outputSize / GGUF_TILE_COLUMNS, config.splits, 1}, {GGUF_REGISTER_THREADS, 1, 1});
+     specializeEpilogue(graph, epilogue, plan.destination());
+   };
+@@ -1006,10 +1021,18 @@
+   const LinearConfig &config = plan.configuration();
+   const LinearTile tile = config.tile;
+   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
++  if (config.splits != 1 || plan.destination() != FloatOutput::BFloat16 || segments.size() != 1 ||
++      segments.front().isFloat() || p.planeInputs())
++    return false;
++  if (tile == LinearTile::GgufRegister) {
++    const QuantizedSegment &s = segments.front();
++    return registerMixShape(plan.workload()) && plan.input() == LinearInput::Table16 &&
++           plan.workload().matrix == LinearMatrix{p.outputSize, p.inputSize} && p.destination == FloatOutput::BFloat16 &&
++           !p.rotation && !p.lora && s.layout == QuantizedSegment::Layout::Planes && s.kernelFormat() == GGUF_FMT_AF8G64 &&
++           s.outputSize == p.outputSize && !s.columnOffset;
++  }
+   return (tile == LinearTile::GgufColumn || tile == LinearTile::GgufMatrix || tile == LinearTile::GgufPrefill) &&
+-         config.splits == 1 && plan.input() == LinearInput::Plain && plan.destination() == FloatOutput::BFloat16 &&
+-         segments.size() == 1 && !segments.front().isFloat() && !p.planeInputs() &&
+-         p.outputSize % (HYPER_CONNECTION_MAXIMUM_STREAMS * GGUF_TILE_COLUMNS) == 0;
++         plan.input() == LinearInput::Plain && p.outputSize % (HYPER_CONNECTION_MAXIMUM_STREAMS * GGUF_TILE_COLUMNS) == 0;
+ }
+ 
+ FloatPlan Linear::floatPlan(uint32_t rows, const QuantizedSegment &segment) const noexcept {
+--- a/dev/tests/engine/BatchedLanes.hpp
++++ b/dev/tests/engine/BatchedLanes.hpp
+@@ -15,7 +15,10 @@
+ 
+ #include <array>
+ #include <bit>
++#include <cmath>
++#include <cstddef>
+ #include <cstdint>
++#include <cstring>
+ #include <functional>
+ #include <iostream>
+ #include <memory>
+@@ -56,41 +59,84 @@
+   bool gdn = false, draft = false;
+ };
+ 
+-// The rows lane `lane`'s latest decode step accepted, which wait on its
+-// current cell's tape for its next step to fold them in
+-// (QwenLaneMetadata::pendingPath): every GDN layer's rows of that path in its
+-// order, field by field (metal/abi/GDN.h), layer by layer.
+-inline std::vector<uint8_t> pendingGdnRows(const model::QwenStateStorage &states, uint32_t lane) {
+-  const model::GdnStateLayout &layout = states.layout().target;
++// Only the convolution inputs of a packed row survive, not its z or
++// projection padding. Compare every live field in accepted path order.
++inline std::vector<uint8_t> gdnTapeRows(const model::GdnStateLayout &layout, const metal::MetalBuffer &buffer,
++                                        uint32_t retained, bool packed) {
+   const uint32_t convolution = layout.convolutionChannels, kv = layout.tapeKvWidth(), heads = layout.recurrentGroups;
+   const std::array<std::pair<uint64_t, uint64_t>, 4> fields{{
+       {0, uint64_t{convolution} * 2},
+-      {gdn_tape_kv_offset(convolution), uint64_t{kv} * 2},
+-      {gdn_tape_decay_offset(convolution, kv), uint64_t{heads} * 4},
+-      {gdn_tape_beta_offset(convolution, kv, heads), uint64_t{heads} * 2},
++      {packed ? offsetof(GDNPackedTape, kv) : gdn_tape_kv_offset(convolution), uint64_t{kv} * 2},
++      {packed ? offsetof(GDNPackedTape, decay) : gdn_tape_decay_offset(convolution, kv), uint64_t{heads} * 4},
++      {packed ? offsetof(GDNPackedTape, beta) : gdn_tape_beta_offset(convolution, kv, heads), uint64_t{heads} * 2},
+   }};
+-  const auto *tape = static_cast<const uint8_t *>(states.current(lane).tape.contents());
++  const auto *tape = static_cast<const uint8_t *>(buffer.contents());
+   require(!layout.layers || tape, "a GDN tape is not CPU-visible");
+   std::vector<uint8_t> rows;
++  rows.reserve(uint64_t{layout.layers} * std::popcount(retained) * (2 * (convolution + kv) + 6 * heads));
+   for (uint32_t layer = 0; layer < layout.layers; ++layer)
+-    for (const auto &[offset, rowBytes] : fields)
+-      for (uint32_t path = states.metadata(lane).pendingPath; path; path &= path - 1) {
+-        const uint8_t *row = tape + layer * layout.tapeLayerBytes() + offset + std::countr_zero(path) * rowBytes;
++    for (const auto &[offset, rowBytes] : fields) {
++      const uint64_t stride = !offset && packed ? GDN_PACKED_WIDTH * 2 : rowBytes;
++      for (uint32_t path = retained; path; path &= path - 1) {
++        const uint8_t *row = tape + layer * layout.tapeLayerBytes() + offset + std::countr_zero(path) * stride;
+         rows.insert(rows.end(), row, row + rowBytes);
+       }
++    }
+   return rows;
+ }
+ 
++inline std::vector<uint8_t> pendingGdnRows(const model::QwenStateStorage &states, uint32_t lane) {
++  const auto &metadata = states.metadata(lane);
++  return gdnTapeRows(states.layout().target, states.currentStep(lane).tape, metadata.pendingPath,
++                     metadata.pendingTape.packed);
++}
++
++// Compare the same point in the recurrence regardless of physical parity.
++// Reconstruct only in this test's copy, never in the lane being checked.
++inline std::vector<uint8_t> committedGdnCell(const model::GdnStateLayout &layout, const metal::MetalBuffer &state,
++                                             const metal::MetalBuffer &tape, uint32_t deferred) {
++  std::vector<uint8_t> cell = bytesOf(state);
++  if (!deferred) return cell;
++  require(layout.format == ops::GdnStateFormat::Float32 && layout.tapeLayerBytes() == sizeof(GDNDeferredTape) &&
++              deferred <= SPLASH_GDN_NARROW_ROWS && tape.contents(),
++          "invalid GDN innovation record");
++  for (uint32_t layer = 0; layer < layout.layers; ++layer) {
++    const auto &record = static_cast<const GDNDeferredTape *>(tape.contents())[layer];
++    std::memcpy(cell.data() + layer * layout.convolutionLayerBytes(), record.carry, sizeof(record.carry));
++    uint8_t *recurrent = cell.data() + layout.convolutionBytes() + layer * layout.recurrentLayerBytes();
++    for (uint32_t head = 0; head < 32; ++head)
++      for (uint32_t dim = 0; dim < 128; ++dim) {
++        float row[128];
++        uint8_t *at = recurrent + (head * 128 + dim) * sizeof(row);
++        std::memcpy(row, at, sizeof(row));
++        for (uint32_t token = 0; token < deferred; ++token) {
++          const float delta = record.innovations[head][token][dim];
++          for (uint32_t col = 0; col < 128; ++col) {
++            const float key = std::bit_cast<float>(uint32_t{record.keys[head / 2][token][col]} << 16);
++            row[col] = std::fma(row[col], record.decays[head][token], key * delta);
++          }
++        }
++        std::memcpy(at, row, sizeof(row));
++      }
++  }
++  return cell;
++}
++
+ inline CommittedState committedState(const model::QwenStateStorage &states, uint32_t lane) {
+   const auto &metadata = states.metadata(lane);
+   // A cell of no bytes (a target without GDN layers') holds nothing.
+   CommittedState state{metadata.lengths,
+                        metadata.pendingPath,
+-                       bytesOf(states.current(lane).stateBase),
++                       committedGdnCell(states.layout().target, states.current(lane).stateBase,
++                                        states.currentStep(lane).tape, metadata.pendingTape.deferredRows),
+                        pendingGdnRows(states, lane),
+                        {},
+                        states.layout().target.layers != 0,
+                        states.layout().draft.layers != 0};
++  const auto &target = states.layout().target;
++  if (target.auxiliaryBytes && metadata.tapeParity != metadata.activeParity)
++    std::memcpy(state.cell.data() + target.convolutionBytes() + target.recurrentBytes(),
++                states.currentStep(lane).auxiliary.contents(), target.auxiliaryBytes);
+   // A ring's keys are [head][slot][dimension] and its values [head][dimension]
+   // [slot]; position p is slot p % window.
+   const auto layout = states.layout().draft;
+--- a/dev/tests/engine/gdn_decode_metal_test.mm
++++ b/dev/tests/engine/gdn_decode_metal_test.mm
+@@ -24,6 +24,7 @@
+ // the rows of no lane as they were. Cells packed back to back keep every byte
+ // a step does not write, and no step or fold reads a tape row off its pending
+ // path.
++#include "BatchedLanes.hpp"
+ #include "ChainRows.hpp"
+ #include "TestBuffers.hpp"
+ #include "TestChecks.hpp"
+@@ -54,6 +55,7 @@
+ #include <optional>
+ #include <stdexcept>
+ #include <string>
++#include <string_view>
+ #include <tuple>
+ #include <vector>
+ 
+@@ -1921,6 +1923,176 @@
+   std::cout << what << ": three steps as eight simdgroups leave them\n";
+ }
+ 
++// A conventional step and an optimized one from identical prompt states.
++// Never copy a state between them after that. A discarded materialization
++// must leave enough in the old checkpoint and tape to retry with other rows.
++void packedTapeTransitions(MetalBackend &backend, const GdnShape &shape, GdnStateFormat format) {
++  const Cell cell(shape, format);
++  const auto &layout = cell.layout;
++  const uint32_t width = shape.valueHeads * kHeadDim;
++  Random random(0x71AE04);
++  const auto fill = [&](const MetalBuffer &buffer) {
++    auto *data = static_cast<uint16_t *>(buffer.contents());
++    for (uint64_t i = 0; i < buffer.sizeBytes() / 2; ++i) data[i] = floatToBf16(random.unit());
++  };
++  GdnDecodeBuffers common;
++  common.convolutionWeights = sharedBuffer(backend, shape.convolutionDimension * kTaps * 2);
++  common.decayWeights = sharedBuffer(backend, shape.valueHeads * sizeof(float));
++  common.timeBias = sharedBuffer(backend, shape.valueHeads * 2);
++  common.tree = sharedBuffer(backend, 2 * kRows * sizeof(TreeRow));
++  common.mixerNorm = makeNormWeights(backend, kHeadDim, true, [&](uint32_t) { return random.unit(); });
++  fill(common.convolutionWeights);
++  fill(common.timeBias);
++  for (uint32_t head = 0; head < shape.valueHeads; ++head)
++    static_cast<float *>(common.decayWeights.contents())[head] = -std::exp(random.unit());
++  std::array<MetalBuffer, kLayers> projection;
++  for (auto &layer : projection) layer = sharedBuffer(backend, 2 * kRows * shape.packedWidth * 2);
++
++  struct Stream {
++    std::array<std::array<LaneCell, 2>, 2> cells;
++    std::array<splash::model::QwenLaneMetadata, 2> lanes{};
++    std::array<MetalBuffer, kLayers> hidden;
++    MetalBuffer exact, coded;
++    LaneCell at(uint32_t lane, uint32_t next) const {
++      return {cells[lane][lanes[lane].activeParity ^ next].state, cells[lane][lanes[lane].tapeParity ^ next].tape};
++    }
++  } reference, optimized;
++  for (auto *stream : {&reference, &optimized}) {
++    for (auto &lane : stream->cells)
++      for (LaneCell &entry : lane) {
++        const auto base = sharedBuffer(backend, layout.runningCellBytes());
++        entry = {backend.view(base, 0, cell.bytes), backend.view(base, cell.bytes, layout.tapeBytes())};
++        std::memset(base.contents(), 0xFF, base.sizeBytes());
++      }
++    for (auto &hidden : stream->hidden) hidden = sharedBuffer(backend, 2 * kRows * width * 2);
++    stream->exact = sharedBuffer(backend, cell.bytes);
++    stream->coded = sharedBuffer(backend, layout.cachedCellBytes());
++  }
++  for (uint32_t lane = 0; lane < 2; ++lane) {
++    const auto state = reference.at(lane, 0).state;
++    fill(state);
++    if (format == GdnStateFormat::Float32) {
++      auto *values = reinterpret_cast<float *>(static_cast<uint8_t *>(state.contents()) + cell.convBytes);
++      for (uint64_t i = 0; i < layout.recurrentBytes() / sizeof(float); ++i) values[i] = random.unit();
++    }
++    std::memcpy(optimized.at(lane, 0).state.contents(), state.contents(), cell.bytes);
++  }
++
++  enum Kind { Chain, Branch, Discard, Capture, Mixed };
++  struct Round { uint32_t rows; Kind kind; uint32_t deferred; };
++  const Round rounds[] = {{8, Chain, 0},   {8, Branch, 8},  {8, Discard, 0}, {3, Chain, 0},
++                          {8, Branch, 1},  {16, Chain, 0},  {8, Branch, 0},  {8, Capture, 0},
++                          {8, Branch, 5},  {8, Mixed, 0},   {8, Branch, 5},  {8, Capture, 0},
++                          {16, Branch, 0}, {8, Branch, 8},  {8, Mixed, 0},   {8, Capture, 0}};
++  const BlockTree branch{{0, 0, 0, 2, 2, 4, 4, 6, 6, 8, 8, 10, 10, 12, 12, 12}};
++  const auto retained = sharedBuffer(backend, sizeof(uint32_t));
++  const PreparedTables tables(backend, LinearInput::Table16, width, 2);
++  for (const auto *buffer : {&tables.table, &tables.sums, &tables.referenceTable, &tables.referenceSums})
++    std::memset(buffer->contents(), 0, buffer->sizeBytes());
++  uint32_t index = 0;
++  for (const auto &[rows, kind, expected] : rounds) {
++    const std::string where = "packed GDN " + std::string(formatName(format)) + " step " + std::to_string(++index);
++    const uint32_t lanes = kind == Mixed ? 2 : 1;
++    const std::array<GdnDecodeBlock, 2> blocks{{{0, rows, reference.lanes[0].pendingPath},
++                                                 {rows, 4, reference.lanes[1].pendingPath}}};
++    const StepBlocks step(backend, std::span(blocks).first(lanes));
++    const StepRows geometry{lanes, step.rows, step.cap};
++    auto *tree = static_cast<TreeRow *>(common.tree.contents());
++    for (uint32_t row = 0; row < rows; ++row) tree[row] = kind == Chain ? chainRow(row) : branch.node(row);
++    for (uint32_t row = rows; row < step.rows; ++row) tree[row] = chainRow(row - rows);
++    const uint32_t path = rows == 3 ? 1u : tree[rows - 1].ancestors;
++    *static_cast<uint32_t *>(retained.contents()) = path;
++    for (auto &layer : projection) fill(layer);
++    const auto output = gdnStepTape(shape, format, geometry, optimized.lanes[0].pendingTape,
++                                    blocks[0].pendingPath, kind == Capture);
++    require(output.packed == (lanes == 1 && rows <= 8) &&
++                output.deferredRows == (AEON4_DEFER_GDN && format == GdnStateFormat::Float32 ? expected : 0u),
++            where + ": wrong packed or checkpoint policy");
++
++    CommandGraph graph;
++    for (auto *stream : {&reference, &optimized}) {
++      std::array<LaneCell, 2> current, next;
++      std::array<GdnTapeState, 2> pending;
++      for (uint32_t lane = 0; lane < lanes; ++lane) {
++        current[lane] = stream->at(lane, 0);
++        next[lane] = stream->at(lane, 1);
++        pending[lane] = stream->lanes[lane].pendingTape;
++        std::memset(next[lane].state.contents(), 0xA5, cell.bytes);
++        std::memset(next[lane].tape.contents(), 0xFF, layout.tapeBytes());
++      }
++      GdnDecodeBuffers buffers = step.into(common);
++      buffers.states = cellTable(std::span(current).first(lanes), std::span(next).first(lanes));
++      buffers.pendingTapes = std::span(pending).first(lanes);
++      if (stream == &optimized) {
++        buffers.stepTape = output;
++        buffers.linearScratch = tables.scratch();
++      } else {
++        buffers.linearScratch = {.input = tables.referenceTable, .sums = tables.referenceSums};
++      }
++      for (uint32_t layer = 0; layer < kLayers; ++layer) {
++        buffers.hidden = stream->hidden[layer];
++        buffers.packed = projection[layer];
++        if (buffers.stepTape.packed) {
++          const uint64_t stride = layout.tapeLayerBytes();
++          if (index == 1 && layer == 1) {
++            CommandGraph wrong;
++            buffers.packed = backend.view(next[0].tape, 0, stride);
++            rejects([&] {
++              (void)GDN::addDecode(wrong, buffers, shape, layer, cell.strides(), GdnHeadOrder::Tiled, LinearInput::Plain);
++            }, "not on its output tape", "accepted the previous layer's packed rows");
++          }
++          buffers.packed = backend.view(next[0].tape, layer * stride, stride);
++          // Include the padding of a projection that stores 16 rows.
++          std::memcpy(buffers.packed.contents(), projection[layer].contents(), kRows * shape.packedWidth * 2);
++        }
++        (void)GDN::addDecode(graph, buffers, shape, layer, cell.strides(), GdnHeadOrder::Tiled,
++                             layer ? LinearInput::Table16 : LinearInput::Plain, layer ? 16 : SPLASH_GDN_DECODE_SIMDGROUPS);
++      }
++      if (kind == Capture) {
++        for (const bool codes : {false, true}) {
++          const auto &fold = codes ? stream->coded : stream->exact;
++          std::memset(fold.contents(), 0xA5, fold.sizeBytes());
++          GDN::addFold(graph, {next[0].state, next[0].tape, retained, fold, buffers.stepTape.packed}, shape,
++                       kLayers, 2, cell.strides(), codes ? layout.cachedRecurrentLayerBytes() : cell.recurrentLayerBytes,
++                       codes);
++        }
++      }
++    }
++    (void)backend.submitCommandAsync(graph.dispatches()).wait();
++    for (uint32_t layer = 0; layer < kLayers; ++layer)
++      require(!std::memcmp(reference.hidden[layer].contents(), optimized.hidden[layer].contents(), step.rows * width * 2),
++              where + ": hidden rows differ");
++    require(!std::memcmp(tables.table.contents(), tables.referenceTable.contents(), tables.tableSize) &&
++                !std::memcmp(tables.sums.contents(), tables.referenceSums.contents(), tables.sumsSize),
++            where + ": out-projection table differs");
++    if (kind == Capture)
++      require(!std::memcmp(reference.exact.contents(), optimized.exact.contents(), cell.bytes) &&
++                  !std::memcmp(reference.coded.contents(), optimized.coded.contents(), layout.cachedCellBytes()),
++              where + ": branched page capture differs");
++    for (uint32_t lane = 0; lane < lanes; ++lane) {
++      const auto plain = reference.at(lane, 1), result = optimized.at(lane, 1);
++      const uint32_t all = chainPath(blocks[lane].rows);
++      require(gdnTapeRows(layout, plain.tape, all, false) == gdnTapeRows(layout, result.tape, all, output.packed),
++              where + ": tape fields differ");
++      if (output.deferredRows) {
++        const auto *untouched = static_cast<const uint8_t *>(result.state.contents());
++        require(std::all_of(untouched, untouched + cell.bytes, [](uint8_t b) { return b == 0xA5; }),
++                where + ": deferred step wrote a dense state");
++        const auto replay = committedGdnCell(layout, optimized.at(lane, 0).state, result.tape, output.deferredRows);
++        require(!std::memcmp(plain.state.contents(), replay.data(), cell.bytes),
++                where + ": recorded innovation differs from the accepted path");
++      } else {
++        require(!std::memcmp(plain.state.contents(), result.state.contents(), cell.bytes),
++                where + ": materialized state differs");
++      }
++      if (kind != Discard) {
++        reference.lanes[lane].commitDecode(lane ? chainPath(2) : path, {});
++        optimized.lanes[lane].commitDecode(lane ? chainPath(2) : path, output);
++      }
++    }
++  }
++}
++
+ void rejectsInvalid(MetalBackend &backend) {
+   const GdnShape &shape = kShapes.front();
+   Fixture fixture(backend, shape, 1);
+@@ -2418,9 +2590,16 @@
+ 
+ int main(int argc, char **argv) {
+   try {
+-    if (argc != 2)
+-      throw std::invalid_argument("usage: gdn-decode METALLIB");
++    const bool packedOnly = argc == 3 && std::string_view(argv[2]) == "--packed-tape";
++    if (argc != 2 && !packedOnly)
++      throw std::invalid_argument("usage: gdn-decode METALLIB [--packed-tape]");
+     MetalBackend backend(argv[1]);
++    const auto shape35 = std::ranges::find(kShapes, 32u, &GdnShape::valueHeads);
++    require(shape35 != kShapes.end(), "missing 35B GDN geometry");
++    for (const auto format : {GdnStateFormat::Float32, GdnStateFormat::BFloat16})
++      packedTapeTransitions(backend, *shape35, format);
++    std::cout << "gdn_decode_metal_test packed tape: PASS (defer=" << AEON4_DEFER_GDN << ")\n";
++    if (packedOnly) return 0;
+     rejectsInvalid(backend);
+     for (const GdnShape &shape : kShapes)
+       for (const uint32_t lanes : {1U, kMaxLanes})
+--- a/dev/tests/engine/kernel_selection_golden.txt
++++ b/dev/tests/engine/kernel_selection_golden.txt
+@@ -4038,7 +4038,7 @@
+ 9,0 gdn-prefill kh16-vh48-p16512 5d84158a967d0d6a
+ 9,0 gdn-prefill kh16-vh48-p16640 5d84158a967d0d6a
+ 9,0 gdn-prefill kh16-vh64-p20736 5d84158a967d0d6a
+-9,0 hyper-norm group-rows 6cc9aca3a5104b43
++9,0 hyper-norm group-rows 4e2d44fd436588f3
+ 9,0 moe-decode Flint 247571fa198ee18e
+ 9,0 moe-decode Flint-iq3xxs b0b5e3408b0e17ae
+ 9,0 moe-decode Inkling-2-Mini 797349a872bb3c7d
+@@ -5367,7 +5367,7 @@
+ 9,11 gdn-prefill kh16-vh48-p16512 2d0a72723d32e8c5
+ 9,11 gdn-prefill kh16-vh48-p16640 2d0a72723d32e8c5
+ 9,11 gdn-prefill kh16-vh64-p20736 2d0a72723d32e8c5
+-9,11 hyper-norm group-rows 49108636e9b1c7e2
++9,11 hyper-norm group-rows 7cb447dae1d64668
+ 9,11 moe-decode Flint 247571fa198ee18e
+ 9,11 moe-decode Flint-iq3xxs b0b5e3408b0e17ae
+ 9,11 moe-decode Inkling-2-Mini 797349a872bb3c7d
+@@ -5810,7 +5810,7 @@
+ 9,14 gdn-prefill kh16-vh48-p16512 2d0a72723d32e8c5
+ 9,14 gdn-prefill kh16-vh48-p16640 2d0a72723d32e8c5
+ 9,14 gdn-prefill kh16-vh64-p20736 2d0a72723d32e8c5
+-9,14 hyper-norm group-rows 092216eb3ac2905d
++9,14 hyper-norm group-rows 6dbcb4c5fbeca7e6
+ 9,14 moe-decode Flint 247571fa198ee18e
+ 9,14 moe-decode Flint-iq3xxs b0b5e3408b0e17ae
+ 9,14 moe-decode Inkling-2-Mini 797349a872bb3c7d
+@@ -6253,7 +6253,7 @@
+ 9,16 gdn-prefill kh16-vh48-p16512 2d0a72723d32e8c5
+ 9,16 gdn-prefill kh16-vh48-p16640 2d0a72723d32e8c5
+ 9,16 gdn-prefill kh16-vh64-p20736 2d0a72723d32e8c5
+-9,16 hyper-norm group-rows 4e2d44fd436588f3
++9,16 hyper-norm group-rows 6e742e4ba5f5e61b
+ 9,16 moe-decode Flint 247571fa198ee18e
+ 9,16 moe-decode Flint-iq3xxs b0b5e3408b0e17ae
+ 9,16 moe-decode Inkling-2-Mini 797349a872bb3c7d
+@@ -6696,7 +6696,7 @@
+ 9,20 gdn-prefill kh16-vh48-p16512 23a3e84afc9b30ac
+ 9,20 gdn-prefill kh16-vh48-p16640 23a3e84afc9b30ac
+ 9,20 gdn-prefill kh16-vh64-p20736 23a3e84afc9b30ac
+-9,20 hyper-norm group-rows 6533d2f8afb5f8d7
++9,20 hyper-norm group-rows 5554850a1d24f279
+ 9,20 moe-decode Flint 247571fa198ee18e
+ 9,20 moe-decode Flint-iq3xxs b0b5e3408b0e17ae
+ 9,20 moe-decode Inkling-2-Mini 797349a872bb3c7d
+@@ -7139,7 +7139,7 @@
+ 9,40 gdn-prefill kh16-vh48-p16512 d7f4c3d369dacd90
+ 9,40 gdn-prefill kh16-vh48-p16640 d7f4c3d369dacd90
+ 9,40 gdn-prefill kh16-vh64-p20736 d7f4c3d369dacd90
+-9,40 hyper-norm group-rows 09062262890c04bb
++9,40 hyper-norm group-rows 6533d2f8afb5f8d7
+ 9,40 moe-decode Flint 247571fa198ee18e
+ 9,40 moe-decode Flint-iq3xxs b0b5e3408b0e17ae
+ 9,40 moe-decode Inkling-2-Mini 797349a872bb3c7d
+@@ -7582,7 +7582,7 @@
+ 9,60 gdn-prefill kh16-vh48-p16512 75368d02480af12b
+ 9,60 gdn-prefill kh16-vh48-p16640 75368d02480af12b
+ 9,60 gdn-prefill kh16-vh64-p20736 75368d02480af12b
+-9,60 hyper-norm group-rows 2b082a72d7d4e20f
++9,60 hyper-norm group-rows 434c742fe0b748ad
+ 9,60 moe-decode Flint 247571fa198ee18e
+ 9,60 moe-decode Flint-iq3xxs b0b5e3408b0e17ae
+ 9,60 moe-decode Inkling-2-Mini 797349a872bb3c7d
+@@ -8025,7 +8025,7 @@
+ 9,80 gdn-prefill kh16-vh48-p16512 3a910582cbb4882f
+ 9,80 gdn-prefill kh16-vh48-p16640 3a910582cbb4882f
+ 9,80 gdn-prefill kh16-vh64-p20736 3a910582cbb4882f
+-9,80 hyper-norm group-rows a3476529dd5f7be3
++9,80 hyper-norm group-rows 09062262890c04bb
+ 9,80 moe-decode Flint 247571fa198ee18e
+ 9,80 moe-decode Flint-iq3xxs b0b5e3408b0e17ae
+ 9,80 moe-decode Inkling-2-Mini 797349a872bb3c7d
+--- a/dev/tests/engine/linear_plan_test.mm
++++ b/dev/tests/engine/linear_plan_test.mm
+@@ -203,6 +203,41 @@
+     }
+ }
+ 
++// Register HyperMix can consume the low step's table directly, but only
++// when all four streams are present and the two-lane tile can hold them.
++void registerMixPlans() {
++  constexpr uint32_t n = 8192, k = 256;
++  const Projection up = blockProjection(n, k, 1, GGUF_FMT_AF8G64);
++  for (const StepKind step : {StepKind::Decode, StepKind::Prefill}) {
++    const Linear linear = gpu(9, 20, step);
++    for (uint32_t rows = 3; rows <= 16; ++rows) {
++      const LinearPlan plain = linear.plan(up, rows);
++      const auto mix = linear.hyperMixPlan(up, rows);
++      require(mix && mix->workload().epilogue == LinearEpilogue::HyperMix &&
++                  mix->configuration() == plain.configuration() && mix->configuration().tile == LinearTile::GgufRegister &&
++                  mix->input() == LinearInput::Table16 && mix->storageRows() == (rows <= 8 ? 8U : 16U) &&
++                  sameScratch(mix->scratchSize(), plain.scratchSize()) && !mix->gateScratchBytes(),
++              "the register mix lost the plain up projection's Table16 plan at " + std::to_string(rows) + " rows");
++    }
++    const auto column = linear.hyperMixPlan(up, 2);
++    require(column && column->configuration().tile == LinearTile::GgufColumn && !linear.hyperMixPlan(up, 17),
++            "the register mix displaced the column tile or took a third table tile");
++    const Projection padded(n, k, BlockWeights{{QuantizedSegment::planes(GGUF_FMT_AF8G64, n - 64, k, {}, {}, {})}});
++    Projection logits = up, updated = up;
++    logits.destination = FloatOutput::Float32;
++    updated.lora.rank = 4;
++    for (const Projection &other : {blockProjection(n, k, 1, GGUF_FMT_AF4G64), blockProjection(n, k, 2, GGUF_FMT_AF8G64),
++                                    blockProjection(n, 512, 1, GGUF_FMT_AF8G64),
++                                    blockProjection(10240, k, 1, GGUF_FMT_AF8G64), padded, logits, updated})
++      require(!linear.hyperMixPlan(other, 9), "a register mix took an unsupported projection");
++  }
++  for (const auto [rows, splits] : {std::pair{2U, 1U}, {17U, 1U}, {9U, 2U}})
++    rejects([&] {
++      (void)Linear::plan({{n, k}, rows, LinearEpilogue::HyperMix},
++                         {.tile = LinearTile::GgufRegister, .splits = splits}, FloatOutput::BFloat16);
++    }, "the register mix takes an unsplit", "a register mix accepted a split or the wrong row count");
++}
++
+ // Apple9's plans of 65 to 192 rows run the staged tile's row groups (stagedRowGroups), whatever their grid and format, and
+ // of more the prefill tile: a prefill chunk's are a decode step's of its rows (prefillDecodeTileRows).
+ void decodeStepsRunRowGroups() {
+@@ -2249,6 +2284,32 @@
+   rejects([&] { (void)wideGguf.rows(backend, {{0, 0}}); }, "block projection has no segments", "a view of no rows");
+ }
+ 
++// Only the up projection's input and Table16 scratch have padding. A mix
++// with nine live rows must accept exactly nine normalized and output rows.
++void registerMixExtents(metal::MetalBackend &backend) {
++  constexpr uint32_t n = 8192, k = 256, rows = 9, stored = 16;
++  const Linear apple9 = gpu(9, 20, StepKind::Decode);
++  const Projection up(n, k, BlockWeights{{segmentPlanes(backend, GGUF_FMT_AF8G64, n, k)}});
++  const LinearPlan mix = apple9.hyperMixPlan(up, rows).value();
++  const std::array<test::BufferExtent, 5> extents{{
++      {0, stored * k * 2, 2, "projection input"},
++      {1, rows * 2048 * 2, 2, "projection output"},
++      {2, rows * n * 2, 2, "projection normalized"},
++      {3, stored * k * 2, 2, "projection scratch table"},
++      {4, 2 * table16_sums_per_tile(k) * sizeof(float), 4, "projection scratch sums"},
++  }};
++  test::requireExtents(backend, extents, [&](metal::CommandGraph &graph, const auto &b) {
++    (void)apple9.add(graph, {.input = b[0], .output = b[1], .residual = b[2], .scratch = {b[3], b[4], {}, {}},
++                             .prepared = {b[0], LinearInput::Table16}}, up, mix);
++  });
++  metal::CommandGraph refused;
++  rejects([&] { (void)gpu(10, 20).add(refused, {}, up, mix); }, "on Apple9",
++          "a different GPU family accepted Apple9's register mix");
++  rejects([&] { (void)apple9.add(refused, {}, blockProjection(n, k, 1, GGUF_FMT_AF4G64), mix); }, "af8g64",
++          "a register mix accepted another format at dispatch");
++  require(refused.empty(), "a refused register mix encoded a dispatch");
++}
++
+ // Each scratch field of a GGUF register plan at its extent and one element
+ // short: the Apple9 decode tile that reads an activation table, on a plan of
+ // a 40-core Apple9 GPU that splits K. requireExtent only encodes, so this
+@@ -2347,7 +2408,17 @@
+ 
+ int main(int argc, char **argv) {
+   try {
+-    require(argc == 2, "usage: linear-plan <production.metallib|--cpu>");
++    const bool mixOnly = argc == 3 && std::string_view(argv[2]) == "register-mix";
++    require(argc == 2 || mixOnly, "usage: linear-plan <production.metallib|--cpu> [register-mix]");
++    registerMixPlans();
++    if (mixOnly) {
++      if (std::string_view(argv[1]) != "--cpu") {
++        metal::MetalBackend backend(argv[1]);
++        registerMixExtents(backend);
++      }
++      std::cout << "Register mix plans: PASS\n";
++      return 0;
++    }
+     ggufPlans();
+     matrixTileFamilies();
+     scratchBoundsRotated();
+@@ -2381,6 +2452,7 @@
+     blockExtents(backend);
+     floatSegmentGrids(backend);
+     leadingInputViews(backend);
++    registerMixExtents(backend);
+     registerTileExtents(backend);
+     registerSplitUnits(backend);
+     std::cout << "Linear plans: PASS\n";
+--- a/dev/tests/engine/qwen4_kernels_test.mm
++++ b/dev/tests/engine/qwen4_kernels_test.mm
+@@ -783,6 +783,48 @@
+                                " on the prefill tile");
+ }
+ 
++// Qwen4-35B on Apple9. Compare the prepared low table and fused mix with
++// a plain low step, ordinary register projection and standalone stream mix.
++// A partial tile must neither read padded normalized rows nor store them.
++void registerMixTest(MetalBackend &backend, bool exact) {
++  std::mt19937 rng(31);
++  constexpr ops::HyperShape shape{model::kQwen4_35BLayout.hiddenSize, kStreams, model::kQwen4_35BLayout.hyperRank};
++  constexpr uint32_t width = shape.width(), rank = shape.rank;
++  const auto f = gguf_reference::Fmt(GGUF_FMT_AF8G64);
++  const auto planes = gguf_reference::repack(f, gguf_reference::makeNative(f, width, rank, rng), width, rank, nullptr);
++  const ops::Projection up(width, rank, ops::BlockWeights{{ops::QuantizedSegment::planes(
++      GGUF_FMT_AF8G64, width, rank, upload(backend, planes.w0), {}, upload(backend, planes.meta))}});
++  const ops::Linear linear(backend.capabilities(), ops::Int8Activations::Off, ops::StepKind::Decode);
++  for (const uint32_t rows : {3U, 8U, 9U, 16U}) {
++    const auto plain = linear.plan(up, rows);
++    const auto mix = linear.hyperMixPlan(up, rows);
++    if (!mix || mix->configuration().tile != ops::LinearTile::GgufRegister)
++      throw std::runtime_error("missing Apple9 register mix at " + std::to_string(rows) + " rows");
++    const uint32_t stored = plain.storageRows();
++    const auto size = plain.scratchSize();
++    const ops::LinearScratch table{scratch(backend, size.input), scratch(backend, size.sums), {}, {}};
++    const auto low = bf16s(randoms(rng, stored * rank, 2.0f));
++    const MetalBuffer lowered = upload(backend, low), raw = upload(backend, low);
++    const MetalBuffer normalized = upload(backend, bf16s(randoms(rng, rows * width, 1.0f)));
++    const MetalBuffer gate = scratch(backend, stored * width * 2), apart = scratch(backend, rows * shape.hidden * 2);
++    const MetalBuffer mixed = scratch(backend, stored * shape.hidden * 2);
++    std::memset(mixed.contents(), 0xa5, mixed.sizeBytes());
++    CommandGraph graph;
++    ops::HyperConnection::addLow(graph, lowered, shape, rows);
++    linear.add(graph, {.input = lowered, .output = gate, .scratch = table}, up, plain);
++    ops::HyperConnection::addMix(graph, normalized, gate, apart, shape, rows);
++    const auto prepared = ops::HyperConnection::addLow(graph, raw, shape, rows, table, mix->input());
++    linear.add(graph, {.input = raw, .output = mixed, .residual = normalized, .scratch = table, .prepared = prepared},
++               up, *mix);
++    run(backend, graph);
++    const auto *out = static_cast<const uint16_t *>(mixed.contents());
++    check(sameValues(exact, apart, mixed, apart.sizeBytes()) &&
++              std::all_of(out + rows * shape.hidden, out + stored * shape.hidden, [](uint16_t v) { return v == 0xa5a5; }),
++          "Apple9 af8g64 up and mix: live rows match the separate mix, padding intact at " +
++              std::to_string(rows) + " rows");
++  }
++}
++
+ // Vectorized MoE combine (moe_combine_vec) against scalar moe_combine across
+ // decode and prefill row counts, including skipped (~0u) routes: bit for bit.
+ void moeCombineVecTest(MetalBackend &backend, bool exact) {
+@@ -3142,9 +3184,13 @@
+   @autoreleasepool {
+     try {
+       const bool bitwise = argc == 3 && std::string(argv[2]) == "bitwise";
+-      if (argc != 2 && !bitwise) throw std::runtime_error("usage: qwen4-kernels METALLIB [bitwise]");
++      const bool mixOnly = argc == 3 && std::string(argv[2]) == "register-mix";
++      if (argc != 2 && !bitwise && !mixOnly)
++        throw std::runtime_error("usage: qwen4-kernels METALLIB [bitwise|register-mix]");
+       MetalBackend backend(argv[1]);
+       const bool exact = !splash::test::shaderValidation();
++      if (backend.capabilities().gpuClass() == splash::GpuClass::Apple9) registerMixTest(backend, exact);
++      else if (mixOnly) throw std::runtime_error("the register mix test requires Apple9");
+       if (bitwise) {
+         // Uninstrumented: the norm's kernels alone, exact.
+         if (!exact) throw std::runtime_error("bitwise runs without shader validation");
+@@ -3155,7 +3201,7 @@
+         hyperLowTest(backend, true);
+         hyperMixUpTest(backend, true);
+         moeCombineVecTest(backend, true);
+-      } else {
++      } else if (!mixOnly) {
+         hyperTest(backend, kHidden, kRank);
+         hyperTest(backend, model::kQwen4_35BLayout.hiddenSize, model::kQwen4_35BLayout.hyperRank);
+         hyperTableTest(backend);
+--- a/dev/tests/engine/qwen_state_storage_test.mm
++++ b/dev/tests/engine/qwen_state_storage_test.mm
+@@ -1001,6 +1001,32 @@
+ // reply's state releases a pooled lane's cell, its tape with it, to fund its
+ // cached cell.
+ void testTapesRideWithTheirCells(metal::MetalBackend &backend) {
++#if AEON4_DEFER_GDN
++  {
++    constexpr model::CompositeStateLayout layout{{1, 3, 8192, 32, 128, 128, ops::GdnStateFormat::Float32, 4096},
++                                                 kDraftState};
++    MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1, queryHostMemory, 0);
++    const test::ClaimScope start(governor, ClaimClass::Floor);
++    model::QwenStateStorage storage(backend, governor.allocationAdmission(), layout, nullptr);
++    require(static_cast<bool>(storage.tryActivateLane(0, 1)), "cannot allocate an auxiliary state");
++    storage.swapParity(0);
++    word(storage.next(0).recurrentLayers[0]) = 41;
++    word(storage.nextStep(0).auxiliary) = 11;
++    storage.swapDecodeParity(0, 0b1011, {true, 0});
++    word(storage.nextStep(0).auxiliary) = 12;
++    storage.swapDecodeParity(0, 0b11, {true, 3});
++    require(word(storage.current(0).recurrentLayers[0]) == 41 && word(storage.currentStep(0).auxiliary) == 12,
++            "deferring GDN lost the committed PLE and QSA history");
++    word(storage.next(0).recurrentLayers[0]) = 42;
++    word(storage.nextStep(0).auxiliary) = 13;
++    require(word(storage.current(0).recurrentLayers[0]) == 41 && word(storage.currentStep(0).auxiliary) == 12,
++            "an uncommitted materialization corrupted the previous checkpoint or auxiliary history");
++    storage.swapDecodeParity(0, 1);
++    require(word(storage.current(0).recurrentLayers[0]) == 42 && word(storage.currentStep(0).auxiliary) == 13,
++            "the first wide step after a deferral lost the newest auxiliary history");
++    storage.releaseLane(0, 1);
++  }
++#endif
+   MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
+                           queryHostMemory, 0);
+   const test::ClaimScope start(governor, ClaimClass::Floor);

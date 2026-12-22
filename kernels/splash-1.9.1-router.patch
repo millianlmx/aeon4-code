@@ -1,0 +1,60 @@
+--- a/runtime/metal/kernels/shared/moe.metal
++++ b/runtime/metal/kernels/shared/moe.metal
+@@ -1,5 +1,6 @@
+ #include "metal/abi/KernelABI.h"
+ #include "metal/kernels/common/activation.h"
++#include "metal/kernels/common/aeon4_route.h"
+ #include "metal/kernels/common/lane_table.h"
+ #include "metal/kernels/common/moe_expert_slab.h"
+ #include "metal/kernels/common/short_convolution_row.h"
+@@ -93,24 +94,42 @@
+     row_routes = ulong(row) * moe_route_top_k(params);
+   // Lane l holds experts l, l + 32, ... Each rank takes the highest remaining
+   // score and the lowest expert id among ties.
++  bool cached = false;
++  if constexpr (!Biased && Slots == 256 && Router == MoeRouter::Softmax && SharedGate)
++    cached = params.experts == 256 && params.top_k == 8;
++  Aeon4Ranks queue = {};
+   float lane_scores[ExpertsPerLane];
+-  for (uint slot = 0; slot < ExpertsPerLane; ++slot)
+-    lane_scores[slot] = row_scores[simd_lane + 32 * slot];
++  if (!cached) {
++    for (uint slot = 0; slot < ExpertsPerLane; ++slot)
++      lane_scores[slot] = row_scores[simd_lane + 32 * slot];
++  }
+   for (uint rank = 0; rank < moe_route_top_k(params); ++rank) {
+     float best = -numeric_limits<float>::infinity();
+     uint best_slot = 0;
+-    for (uint slot = 0; slot < ExpertsPerLane; ++slot) {
+-      if (lane_scores[slot] > best) {
+-        best = lane_scores[slot];
+-        best_slot = slot;
++    if (cached) {
++      // Only a lane that has spent all three picks rereads its slots.
++      if (!queue.left)
++        queue = aeon4_refill(row_scores, simd_lane, queue.taken, best);
++      best = queue.first.score;
++      best_slot = queue.first.slot;
++    } else {
++      for (uint slot = 0; slot < ExpertsPerLane; ++slot) {
++        if (lane_scores[slot] > best) {
++          best = lane_scores[slot];
++          best_slot = slot;
++        }
+       }
+     }
+     const float row_best = simd_max(best);
+     const uint candidate =
+         best == row_best ? simd_lane + 32 * best_slot : 0xFFFFFFFFu;
+     const uint winner = simd_min(candidate);
+-    if (candidate == winner)
+-      lane_scores[best_slot] = -numeric_limits<float>::infinity();
++    if (candidate == winner) {
++      if (cached)
++        queue = aeon4_pop(queue);
++      else
++        lane_scores[best_slot] = -numeric_limits<float>::infinity();
++    }
+     if (simd_lane == 0) {
+       // A biased selection's winner's sigmoid weighs it; its bias only ranked it.
+       ordered[rank] = Biased ? splash_sigmoid(row_logits[winner]) : row_best;

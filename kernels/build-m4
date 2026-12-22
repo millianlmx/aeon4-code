@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Build a private Splash for AEON4. Never modify a shared installation."""
+
+import argparse
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+
+
+PATCHES = Path(__file__).resolve().parent
+COMMIT = '4250b8664936b2cfb21d556bea517c9dfe1961a8'  # Splash 1.9.1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('destination', type=Path, help='new directory for source, virtualenv and launcher')
+    variant = parser.add_mutually_exclusive_group()
+    variant.add_argument('--stock', action='store_true', help='build the pinned release without any patches')
+    variant.add_argument('--verify-kernels', action='store_true',
+                         help='apply the M4 split reduction, expert scheduling, routing and combine kernels')
+    parser.add_argument('--defer-gdn', action='store_true', help='defer eligible FP32 state writes')
+    parser.add_argument('--router', action='store_true', help='also cache three ranked experts per lane')
+    parser.add_argument('--metal-toolchain', type=Path, help='use a local Metal.xctoolchain instead of xcrun')
+    args = parser.parse_args()
+    if (args.stock or args.verify_kernels) and (args.router or args.defer_gdn):
+        parser.error('--router and --defer-gdn require the default M4 patch')
+    dest = args.destination.expanduser().resolve()
+    if dest.exists():
+        parser.error(f'choose a new destination: {dest}')
+    metal, linker = 'xcrun -sdk macosx metal', 'xcrun -sdk macosx metallib'
+    if args.metal_toolchain:
+        tools = args.metal_toolchain.expanduser().resolve() / 'usr/bin'
+        for name in ('metal', 'metallib'):
+            if not (tools / name).is_file():
+                parser.error(f'missing Metal tool: {tools / name}')
+        metal, linker = (shlex.quote(str(tools / name)) for name in ('metal', 'metallib'))
+    source = dest / 'source'
+    source.mkdir(parents=True)
+
+    def run(*cmd):
+        subprocess.run(cmd, check=True, cwd=source)
+
+    run('git', 'init', '-q')
+    run('git', 'fetch', '-q', '--depth=1', 'https://github.com/incoai/splash.git', COMMIT)
+    run('git', 'checkout', '-q', '--detach', 'FETCH_HEAD')
+    version = '1.9.1'
+    if args.verify_kernels:
+        run('git', 'apply', PATCHES / 'splash-1.9.1-verify.patch')
+        version += '-aeon4-verify'
+    elif not args.stock:
+        run('git', 'apply', PATCHES / 'splash-1.9.1-m4.patch')
+        version += '-aeon4-m4'
+    if args.router:
+        shutil.copy2(PATCHES / 'aeon4_route.h', source / 'runtime/metal/kernels/common')
+        run('git', 'apply', PATCHES / 'splash-1.9.1-router.patch')
+        version += '-router'
+    if args.defer_gdn:
+        version += '-deferred'
+    run('make', '-j4', 'install-environment', 'all', f'AEON4_DEFER_GDN={int(args.defer_gdn)}',
+        'METAL=' + metal, 'METALLIB=' + linker)
+
+    # Stage the same allowlist as the upstream release. The source launcher
+    # would otherwise invoke Xcode again, rebuilding with different flags.
+    sys.path.insert(0, str(source))
+    from dev.tools.package import stage_runtime
+    stage_runtime(dest, version, {'commit': COMMIT, 'clean': args.stock})
+    (dest / 'python').symlink_to('source/.venv', target_is_directory=True)
+    (dest / '.venv').symlink_to('python', target_is_directory=True)
+    shutil.copy2(source / 'splash', dest / 'splash')
+    print(f'Built Splash {version}: {dest / "splash"}')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, subprocess.CalledProcessError) as error:
+        sys.exit(f'build-m4: {error}')

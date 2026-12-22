@@ -93,15 +93,95 @@ For **Model Settings → Apply custom recipe**, run `./aeon4 --profile low recip
 
 Keep this terminal open. From another terminal use `~/aeon4-code/aeon4 --connect 8914 test` or point any OpenAI Chat Completions client at `http://127.0.0.1:8914/v1` with model `AEON4-Code:fast`. Set `SPLASH_API_KEY` in both terminals for authentication. Otherwise `serve` is unauthenticated on loopback. `--port` changes the serving port. Use the same `--profile` when connecting. Stop with Ctrl+C. Automatic per-command servers use random bearer keys and ports.
 
+## Choose a DFlash2 draft
+
+The default is still [incoai](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2). To try [Dari's agent-tuned draft](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent) instead, use `./aeon4 --agent-draft serve`. The first run downloads that pinned draft. `--draft-dir PATH` selects a local BF16 draft. Both options work with a standalone server, not `--omlx` or `--connect`. Neither changes the target's verification rules.
+
+### Train against local AEON4 weights
+
+Run these steps **on AC power**, from the repository root. They require the oMLX Python environment used by `quantize/py`. Unload other models and stop any local inference server before capture. Point `TARGET` at the exact MLX weights you intend to serve. `DRAFT` must be an unmodified, unquantized Qwen4 DFlash2 directory. Only use trusted local model directories: the tokenizer can contain Python code.
+
+```sh
+TARGET="$HOME/.omlx/models/Shiftedx/AEON4-35B-A3B-LIBERATED-MLX-4bit-Tuned"
+DRAFT="$HOME/.omlx/models/incoai/Qwen4-35B-A3B-DFlash2"
+
+./quantize/py -m draft.corpus .draft/prompts.jsonl --count 200
+./quantize/py -m draft.capture "$TARGET" "$DRAFT" .draft/prompts.jsonl .draft/capture
+./quantize/py -m draft.train "$DRAFT" .draft/capture .draft/fit --steps 100 --every 50
+```
+
+The 200-prompt pilot uses synthetic examples: 35% tool use, 25% code generation, 20% editing, 10% debugging and 10% long prompts. Half cover multiple languages. The other half split evenly across PostgreSQL migrations, concurrent transactions, Go protocols, Go readers and larger Python projects. The generator never reads your projects or agent logs.
+
+For sanitized examples, supply one JSON object per line with `kind`, `group`, OpenAI `messages` and optional `tools` and `domain`. Give variants of a task the same `group` to keep them on the same side of the validation split. Use several groups per domain. Treat captures as private: token IDs are reversible and the shared matrices come from the target.
+
+Capture runs the local 4-bit target greedily with thinking off, up to 256 new tokens by default. It records teacher predictions and features for the draft, skipping overlong prompts and answers shorter than one block. Rerun the same capture command to continue. Training runs separately, without the 35B model, and simulates Splash's draft packing and [proposal vocabulary](https://github.com/incoai/splash/blob/1.9.1/docs/models.md#drafts). The learning objective follows the [Dari Qwen4 recipe](https://github.com/mupt-ai/dari-inference/tree/main/training/qwen4_dflash). MLX and Splash use different kernels; identical greedy outputs are not guaranteed.
+
+For a 4-bit head, allow about 1.4 GB of shared weights, 4 KiB per captured token plus teacher scores, and about 11 GB for draft exports and the optimizer during a checkpoint write. Use a fresh capture directory for the packed head and FP32 teacher scores. Reduce `--anchors` if training runs short of memory. To resume, repeat the training command with `--resume` and unchanged settings. Use a fresh output directory to change the schedule.
+
+When adapting a draft that already performs well, `--shuffle-epochs` visits every training turn before repeating any. One pass over 850 turns takes `--steps 425 --accumulate 2`. Optional `--anchor-pull 0.001` pulls each update 0.1% toward the starting weights at the peak learning rate and less as the rate decays. Neither option is enabled by default.
+
+`validation.jsonl` replays the same held-out turns before training and at each save. It follows candidate branches and prompt copies until the first miss, then resumes at the target correction. It reports `tokens_per_cycle`, misses by depth and cause, and results by task and domain. `estimated_tokens_per_ms` uses fixed verification costs, not a GPU timer. It cannot predict live load or calibration changes. `last/` is the latest BF16 draft. `best/` only appears if a checkpoint beats the original on this estimate. Nothing replaces your serving draft automatically.
+
+After charging, compare the two drafts on the same target, profile and workloads, one server at a time:
+
+```sh
+./aeon4 --model-dir "$TARGET" --draft-dir "$DRAFT" serve
+# Stop the control server before trying the candidate, if one qualified.
+./aeon4 --model-dir "$TARGET" --draft-dir .draft/fit/best serve
+```
+
+### Private M4 Pro build
+
+With Python 3.12–3.14 and Xcode's Metal tools, build a patched Splash 1.9.1 alongside the unmodified control. Each destination must be new. No Homebrew or oMLX files change.
+
+```sh
+./kernels/build-m4 --stock .draft/control
+./kernels/build-m4 .draft/m4
+PATH="$PWD/.draft/m4:$PATH" ./aeon4 --model-dir "$TARGET" --draft-dir "$DRAFT" check
+```
+
+The patch targets small verification batches. It combines eligible stream mixing with the up projection, changes the two-row normalization choice on larger Apple9 GPUs, reuses affine coefficients and PLE inputs, and writes eligible GDN projections directly into the verification tape. `--defer-gdn` builds the separate recurrent-state experiment. `--router` adds the router experiment below. Neither is enabled by default.
+
+For a separate build with only the verification kernels, use:
+
+```sh
+./kernels/build-m4 --verify-kernels .draft/verify-fast
+PATH="$PWD/.draft/verify-fast:$PATH" ./aeon4 --model-dir "$TARGET" --draft-dir "$DRAFT" serve
+```
+
+This build groups memory accesses in single-lane 4-bit and 8-bit projections and schedules the shared expert earlier in eight-row batches. For AEON4’s eight routed experts, GPU lanes share the softmax calculations and the data needed to combine their outputs with the shared expert. Expert selection, precision, verification policy and draft stay the same. The build excludes the other M4 experiments. Warm up each build before comparing sustained speed; Metal can compile a new pipeline on its first use.
+
+For a kernel comparison, use `--verify-rows all` on both standalone runs with the same draft, prompts and sampling settings. This fixes the verification width for a single request. Then measure normal use with the default `auto`: Splash picks a width from local timings, so even greedy answers can differ. Changing the draft can also change the output.
+
+Compare `bench` with `PATH` pointing to each directory, keeping the target, draft and power state fixed. Omit the `PATH` override to use your installed engine.
+
+### Optional M4 router experiment
+
+This change is independent of the draft. It keeps three ranked expert scores per SIMD lane in [Splash's 256-expert router](https://github.com/incoai/splash/blob/1.9.1/runtime/metal/kernels/shared/moe.metal#L94-L139) and refills a lane only after it wins three times. It keeps FP32 scores, expert-ID tie breaks and the existing normalization. It is experimental: retaining more values in registers can also cost throughput.
+
+Use a separate source checkout with Python 3.12–3.14 and Xcode's Metal tools. The first launch builds Splash. These commands do not patch the installed app.
+
+```sh
+git clone --depth 1 --branch 1.9.1 https://github.com/incoai/splash .draft/splash
+cp kernels/aeon4_route.h .draft/splash/runtime/metal/kernels/common/
+patch -d .draft/splash -p1 < kernels/splash-1.9.1-router.patch
+PATH="$PWD/.draft/splash:$PATH" ./aeon4 --model-dir "$TARGET" --draft-dir "$DRAFT" serve
+```
+
+Compare with unmodified **1.9.1** using the same draft. Check greedy token IDs and decode speed separately before adopting either change. Omit the `PATH` override to return to the installed engine.
+
 ## Measure decode speed
 
 ```sh
 cd ~/aeon4-code
 ./aeon4 bench
+./aeon4 --verify-rows all bench
 ./aeon4 --prompt-tokens 200000 --tokens 768 bench
 ```
 
-Add `--omlx` before `bench` if using oMLX. Each run streams six coding prompts and reports input tokens, cache hits, time to first token, decoded tokens and throughput. The long test uses Python standard library source, not your project. It checks three values hidden in the input, not whether the generated programs pass tests. The first cold prompt can take several minutes. Watch the `cached` column before comparing results. Each answer has an output limit, not a required length.
+Add `--omlx` before `bench` if using oMLX. Each run streams six coding prompts and reports input tokens, cache hits, time to first token, decoded tokens and throughput. When Splash reports speculative cycles, `tok/cycle` is one plus accepted proposals divided by cycles, including prompt copies. A higher value may still be slower if verification takes longer. The long test uses Python standard library source, not your project. It checks three values hidden in the input, not whether the generated programs pass tests. The first cold prompt can take several minutes. Watch the `cached` column before comparing results. Each answer has an output limit, not a required length.
+
+For tool-heavy sessions, compare `./aeon4 --tokens 128 bench-tools` with `./aeon4 --agent-draft --tokens 128 bench-tools` or `./aeon4 --draft-dir PATH --tokens 128 bench-tools`. These 24 short requests use greedy decoding, check the tool name and typed arguments, and never execute a tool. The server must report decode timing. This measures tool-call generation, not a whole agent turn or long-form code.
 
 | Reference run | Weighted decode rate |
 | --- | ---: |

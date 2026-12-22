@@ -8,11 +8,12 @@ import shutil
 import signal
 import sys
 from contextlib import nullcontext
+from pathlib import Path
 
-from benchmark import bench, check
+from benchmark import bench, bench_tools, check
 from clients import CLIENTS, INSTALL, run, test_clients
 from omlx_setup import recipe, setup
-from runtime import CONTEXT, PROFILES, Endpoint, omlx_endpoint, private_server, splash_command, splash_env
+from runtime import CONTEXT, PROFILES, Endpoint, omlx_endpoint, private_server, splash_command, splash_env, splash_sources
 
 
 def main():
@@ -22,10 +23,16 @@ def main():
     backend = parser.add_mutually_exclusive_group()
     backend.add_argument("--omlx", action="store_true", help="use local oMLX instead of starting Splash")
     backend.add_argument("--connect", type=int, metavar="PORT", help="reuse an aeon4 serve process on localhost")
+    parser.add_argument("--model-dir", type=Path, help="local AEON4 weights, requires --draft-dir")
+    parser.add_argument("--verify-rows", choices=("auto", "all"),
+                        help="standalone Splash: adaptive verification (auto) or a full draft block (all) for repeatable comparisons")
+    drafts = parser.add_mutually_exclusive_group()
+    drafts.add_argument("--draft-dir", type=Path, help="standalone Splash: use a local BF16 Qwen4 DFlash2 draft")
+    drafts.add_argument("--agent-draft", action="store_true", help="standalone Splash: use the pinned Dari coding-agent draft")
     parser.add_argument("--port", type=int, default=8914, help="local port for serve (default: 8914)")
-    parser.add_argument("--tokens", type=int, default=768, help="bench: output limit per task")
+    parser.add_argument("--tokens", type=int, default=768, help="bench and bench-tools: output limit per task")
     parser.add_argument("--prompt-tokens", type=int, default=0, help="bench: size of the long coding prompts, e.g. 200000")
-    parser.add_argument("command", choices=["check", "test", "bench", "serve", "setup-omlx", "recipe", *CLIENTS])
+    parser.add_argument("command", choices=["check", "test", "bench", "bench-tools", "serve", "setup-omlx", "recipe", *CLIENTS])
     parser.add_argument("args", nargs=argparse.REMAINDER)
     opt = parser.parse_args()
     command, profile = opt.command, PROFILES[opt.profile]
@@ -33,18 +40,24 @@ def main():
         parser.error("place launcher options before the command")
     if not 4096 <= opt.context <= CONTEXT:
         parser.error(f"--context must be between 4096 and {CONTEXT}")
-    if (opt.omlx or opt.connect is not None) and command not in (*CLIENTS, "check", "test", "bench"):
-        parser.error("--omlx and --connect apply only to check, test, bench and coding clients")
+    if (opt.omlx or opt.connect is not None) and command not in (*CLIENTS, "check", "test", "bench", "bench-tools"):
+        parser.error("--omlx and --connect apply only to check, test, benchmarks and coding clients")
+    if (opt.model_dir or opt.draft_dir or opt.agent_draft or opt.verify_rows) and (
+            opt.omlx or opt.connect is not None or command in ("recipe", "setup-omlx")):
+        parser.error("model, draft and verification options require starting standalone Splash")
     if command == "recipe":
         print(recipe(profile, opt.context))
         return 0
     if command == "setup-omlx":
         setup(omlx_endpoint(), opt.context)
         return 0
+    sources = splash_sources(opt.model_dir, opt.draft_dir, opt.agent_draft)
+    if opt.verify_rows:
+        sources.extend(("--verify-rows", opt.verify_rows))
     if command == "serve":
         if not 1 <= opt.port <= 65535:
             parser.error("invalid --port")
-        cmd = splash_command(profile, opt.context, opt.port)
+        cmd = splash_command(profile, opt.context, opt.port, sources)
         os.execve(cmd[0], cmd, splash_env(os.getenv("SPLASH_API_KEY", "")))
     clients = [command] if command in CLIENTS else []
     if command == "test":
@@ -56,7 +69,9 @@ def main():
             parser.error(f"unknown client {name!r}: use opencode, omp or dsh")
         if not shutil.which(name):
             parser.error(f"{name} not found on PATH. Install it first: {INSTALL[name]}")
-    if command == "bench":
+    if command in ("bench", "bench-tools"):
+        if command == "bench-tools" and opt.prompt_tokens:
+            parser.error("--prompt-tokens is only supported by bench")
         if opt.tokens < 2 or (opt.prompt_tokens and opt.prompt_tokens < 4096):
             parser.error("bench needs --tokens >= 2 and --prompt-tokens 0 or >= 4096")
         if (opt.prompt_tokens or 128) + opt.tokens > opt.context:
@@ -66,7 +81,7 @@ def main():
     elif opt.connect is not None:
         backend = nullcontext(Endpoint(opt.connect, os.getenv("SPLASH_API_KEY", "")))
     else:
-        backend = private_server(profile, opt.context)
+        backend = private_server(profile, opt.context, sources)
     with backend as api:
         context = api.context(profile.model, opt.context)
         print(f"{profile.model} · {api.base_url} · {context} token context", file=sys.stderr, flush=True)
@@ -74,10 +89,13 @@ def main():
             check(api, profile.model)
         elif command == "test":
             return test_clients(clients, api, profile.model, context)
-        elif command == "bench":
+        elif command in ("bench", "bench-tools"):
             if (opt.prompt_tokens or 128) + opt.tokens > context:
                 parser.error(f"benchmark exceeds the server's {context}-token context")
-            bench(api, profile.model, opt.tokens, opt.prompt_tokens, opt.omlx)
+            if command == "bench-tools":
+                bench_tools(api, profile.model, opt.tokens)
+            else:
+                bench(api, profile.model, opt.tokens, opt.prompt_tokens, opt.omlx)
         else:
             return run(command, api, profile.model, context, opt.args)
     return 0

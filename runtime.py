@@ -19,6 +19,8 @@ MODEL = "Millian/AEON4-Code-35B-A3B-MLX-4bit"
 REVISION = "e80aac54bfaf573517026a9da42fa10e8bdbdb11"
 DRAFT = "incoai/Qwen4-35B-A3B-DFlash2"
 DRAFT_REVISION = "c5a9152602aa9af9165e518f1df3aa09688217fe"
+AGENT_DRAFT = "dari-ai/Qwen4-35B-A3B-DFlash2-Agent"
+AGENT_REVISION = "3c4b6387b3e90fd0bf0cf4b1fbb0a6ae4d26d8f9"
 ALIAS = "AEON4-Code"
 CONTEXT = 262144
 HOST = "127.0.0.1"
@@ -100,12 +102,31 @@ def omlx_endpoint():
     return Endpoint(port, os.getenv("OMLX_API_KEY", default_key))
 
 
-def splash_command(profile, context, port):
+def splash_sources(model_dir, draft_dir, agent_draft):
+    if model_dir:
+        if not draft_dir:
+            raise ValueError("--model-dir requires --draft-dir for an offline pair")
+        model_dir = model_dir.expanduser().resolve(strict=True)
+        if not (model_dir / "model.safetensors.index.json").is_file():
+            raise ValueError(f"{model_dir}: expected the local AEON4 MLX model directory")
+        args = ["--model-dir", str(model_dir)]
+    else:
+        args = ["--revision", REVISION]
+    if draft_dir:
+        from draft.checkpoint import read_config
+
+        draft_dir = draft_dir.expanduser().resolve(strict=True)
+        read_config(draft_dir)
+        return args + ["--draft-model", str(draft_dir)]
+    draft, revision = (AGENT_DRAFT, AGENT_REVISION) if agent_draft else (DRAFT, DRAFT_REVISION)
+    return args + ["--draft-model", draft, "--draft-revision", revision]
+
+
+def splash_command(profile, context, port, sources):
     binary = shutil.which("splash")
     if not binary:
         raise RuntimeError("Install Splash: brew install incoai/tap/splash")
-    command = [binary, "serve", "--model", MODEL, "--revision", REVISION,
-               "--draft-model", DRAFT, "--draft-revision", DRAFT_REVISION,
+    command = [binary, "serve", "--model", MODEL, *sources,
                "--host", HOST, "--port", str(port), "--no-webui",
                "--max-context", str(context), "--kv-format", "int8", "--activations", "bf16",
                "--served-model-name", profile.model, "--announce-served-name",
@@ -133,13 +154,14 @@ def _drain(stream):
 
 
 @contextmanager
-def private_server(profile, context):
+def private_server(profile, context, sources):
     with socket.socket() as sock:
         sock.bind((HOST, 0))
         port = sock.getsockname()[1]
     key = secrets.token_urlsafe(32)
-    command = splash_command(profile, context, port)
-    print(f"Starting {profile.model}. First use downloads about 35 GB from Hugging Face.", file=sys.stderr)
+    command = splash_command(profile, context, port, sources)
+    notice = "" if "--model-dir" in sources else " First use downloads about 35 GB from Hugging Face."
+    print(f"Starting {profile.model}.{notice}", file=sys.stderr)
     proc = subprocess.Popen(command, env=splash_env(key), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, start_new_session=True, text=True, errors="replace")
     try:

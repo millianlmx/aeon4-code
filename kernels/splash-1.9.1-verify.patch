@@ -1,0 +1,165 @@
+--- a/runtime/metal/kernels/decode/linear_gguf_sgmatrix.metal
++++ b/runtime/metal/kernels/decode/linear_gguf_sgmatrix.metal
+@@ -293,25 +293,57 @@
+     // tile of destination columns: the segments of a projection never share them.
+     const uint stride = p.out_stride;
+     device atomic_uint *counter = counters + (p.out_offset + base) / GGUF_TILE_COLUMNS;
++    if constexpr (L == 1 && (is_same_v<F, FmtAF8G64> || is_same_v<F, FmtAF4G64>)) {
++      // Only this tile reads its partials. Pack a thread's four values together
++      // inside its 8 x 64 rectangle, even when other fused segments use the old layout.
++      constexpr uint perRow = GGUF_TILE_COLUMNS / 4;
++      static_assert(GGUF_REGISTER_THREADS == GGUF_TABLE16_ROWS * perRow);
++      const uint column = p.out_offset + tg.x * GGUF_TILE_COLUMNS + (tid % perRow) * 4;
++      const auto slot = [&](uint split) {
++        const ulong row = ulong(split) * GGUF_TABLE16_ROWS + tid / perRow;
++        return reinterpret_cast<device coherent(device) float4 *>(partials + row * stride + column);
++      };
++      const float4 local(acc[0][0], acc[0][1]);
++      *slot(tg.y) = local;
++      if (!split_arrive_last(counter, splits, tid, arrival)) return;
++      const auto reduce = [&](uint count) __attribute__((always_inline)) {
++        float4 result = 0;
+ #pragma unroll
+-    for (uint r = 0; r < L; ++r)
+-#pragma unroll
+-      for (uint nf = 0; nf < 2; ++nf) {
+-        device coherent(device) float *slot =
+-            partials + ((ulong(r) * splits + tg.y) * 8 + fn) * stride + p.out_offset + base + nf * 8 + fm;
+-        slot[0] = acc[r][nf].x;
+-        slot[stride] = acc[r][nf].y;
++        for (uint s = 0; s < count; ++s) result += s == tg.y ? local : *slot(s);
++        return result;
++      };
++      // Keep ascending split order, including the last threadgroup's own partial.
++      float4 total;
++      switch (splits) {
++      case 2: total = reduce(2); break;
++      case 4: total = reduce(4); break;
++      case 8: total = reduce(8); break;
++      case 16: total = reduce(16); break;
++      default: total = split_sum(local, tg.y, splits, [&](uint s) { return *slot(s); });
+       }
+-    if (!split_arrive_last(counter, splits, tid, arrival)) return;
++      acc[0][0] = total.xy;
++      acc[0][1] = total.zw;
++    } else {
+ #pragma unroll
+-    for (uint r = 0; r < L; ++r)
++      for (uint r = 0; r < L; ++r)
+ #pragma unroll
+-      for (uint nf = 0; nf < 2; ++nf)
+-        acc[r][nf] = split_sum(acc[r][nf], tg.y, splits, [&](uint s) {
++        for (uint nf = 0; nf < 2; ++nf) {
+           device coherent(device) float *slot =
+-              partials + ((ulong(r) * splits + s) * 8 + fn) * stride + p.out_offset + base + nf * 8 + fm;
+-          return float2(slot[0], slot[stride]);
+-        });
++              partials + ((ulong(r) * splits + tg.y) * 8 + fn) * stride + p.out_offset + base + nf * 8 + fm;
++          slot[0] = acc[r][nf].x;
++          slot[stride] = acc[r][nf].y;
++        }
++      if (!split_arrive_last(counter, splits, tid, arrival)) return;
++#pragma unroll
++      for (uint r = 0; r < L; ++r)
++#pragma unroll
++        for (uint nf = 0; nf < 2; ++nf)
++          acc[r][nf] = split_sum(acc[r][nf], tg.y, splits, [&](uint s) {
++            device coherent(device) float *slot =
++                partials + ((ulong(r) * splits + s) * 8 + fn) * stride + p.out_offset + base + nf * 8 + fm;
++            return float2(slot[0], slot[stride]);
++          });
++    }
+     split_release(counter, tid);
+   }
+ #pragma unroll
+--- a/runtime/metal/kernels/shared/moe_gguf.metal
++++ b/runtime/metal/kernels/shared/moe_gguf.metal
+@@ -444,8 +444,8 @@
+ // threadgroups start beside the gate/up pass's last ones, where the passes apart leave cores idle through the gate/up
+ // pass's tail and pay a dependent dispatch. Threadgroup i of the grid of the live tiles' G + D threadgroups each
+ // (MoeTileCount::chained_grid), G = intermediate / 32 and D = hidden / 64 column tiles a tile, runs gate/up column tile
+-// i % G of tile i / G below G * tiles, as moe_expert_gguf_gate_up runs it, and from there down column tile j % D of
+-// tile j / D, j = i - G * tiles, as moe_expert_gguf_down does, in the formats of MOE_CONSTANT_FORMAT0-3 (gate/up) and
++// i % G of scheduled(i / G) below G * tiles, as moe_expert_gguf_gate_up runs it, and from there down column tile j % D
++// of scheduled(j / D), j = i - G * tiles, as moe_expert_gguf_down does, in the formats of MOE_CONSTANT_FORMAT0-3 and
+ // MOE_CONSTANT_DOWN_FORMAT0-1 (down): every intermediate and output is the bits of the passes apart. A tile's down
+ // threadgroups wait for its gate/up ones through the tile's counters, which the grouping zeroes (MoeTileCount): each
+ // gate/up threadgroup arrives at the tile's count, split_arrive_last's fences around it, and the last marks each down
+@@ -480,6 +480,13 @@
+   threadgroup uint arrival[1], marks[MOE_CHAINED_MAX_DOWN_COLUMNS];
+   const uint G = p.gate_up.output_size / GGUF_STAGED_COLUMNS, D = p.down.output_size / GGUF_TILE_COLUMNS;
+   const uint live = tile_count[0];
++  // The resident shared expert is last in tile storage. Start it first on
++  // narrow steps so its full-row work overlaps the smaller routed tiles.
++  const auto scheduled = [&](uint slot) {
++    if constexpr (Rows == 8 && Shared == 1 && !Matrix)
++      return live - 1 - slot;
++    return slot;
++  };
+   device atomic_uint *counters =
+       reinterpret_cast<device atomic_uint *>(tile_count + sizeof(MoeTileCount) / sizeof(uint));
+   threadgroup float2 *scales = reinterpret_cast<threadgroup float2 *>(stage) + simd_group * kMoeScaleStage;
+@@ -494,7 +501,7 @@
+                                                   moe_chained_down_formats(), kMoeColumnTiles);
+   };
+   if (i < G * live) {
+-    const uint y = i / G;
++    const uint y = scheduled(i / G);
+     if constexpr (Matrix)
+       moe_matrix_gate_up_tile<Tables, Shared, Activation>(
+           input, tiles, y, gsw0, gsw1, gsmeta, usw0, usw1, usmeta, intermediate, slots, expert_scales, grouped_routes,
+@@ -516,7 +523,7 @@
+       }
+     return;
+   }
+-  const uint j = i - G * live, y = j / D, x = j % D;
++  const uint j = i - G * live, y = scheduled(j / D), x = j % D;
+   device atomic_uint *mark = counters + y * moe_chained_tile_words(D) + 1 + x;
+   if (thread_index == 0) {
+     bool ready = false;
+--- a/runtime/metal/kernels/shared/moe.metal
++++ b/runtime/metal/kernels/shared/moe.metal
+@@ -118,6 +118,18 @@
+     }
+   }
+   simdgroup_barrier(mem_flags::mem_threadgroup);
++  if constexpr (Router == MoeRouter::Softmax && Slots == 256) {
++    if (moe_route_top_k(params) == 8) {
++      // Share the eight numerators, but add them in rank order as below.
++      const float numerator = fast::exp2((ordered[simd_lane % 8] - ordered[0]) * 1.44269504089f);
++      float denominator = 0.0f;
++#pragma unroll
++      for (uint other = 0; other < 8; ++other)
++        denominator += simd_broadcast(numerator, other);
++      if (simd_lane < 8) routing_weights[row_routes + simd_lane] = numerator / denominator;
++      return;
++    }
++  }
+   for (uint rank = simd_lane; rank < moe_route_top_k(params); rank += 32) {
+     float denominator = 0.0f;
+     if constexpr (Router == MoeRouter::Softmax) {
+@@ -483,6 +495,24 @@
+   uint dimension = group.y * 256 + thread_index;
+   if (row >= params.rows || dimension >= params.hidden_size)
+     return;
++  if (params.routes_per_row == 9 && params.hidden_size % 256 == 0) {
++    // All lanes need the same nine route descriptors. Read them together,
++    // then broadcast in rank order, including the shared expert last.
++    const ulong route = ulong(row) * 9 + min(thread_index % 32, 8u);
++    const uint grouped = route_rows[route];
++    const float weight = routing_weights[route];
++    const ulong out = ulong(row) * params.hidden_size + dimension;
++    float sum = float(residual[out]);
++#pragma unroll
++    for (uint slot = 0; slot < 9; ++slot) {
++      const uint source = simd_broadcast(grouped, slot);
++      const float w = simd_broadcast(weight, slot);
++      if (source != ~0u)
++        sum += w * float(expert_output[ulong(source) * params.hidden_size + dimension]);
++    }
++    output[out] = bfloat(sum);
++    return;
++  }
+   output[ulong(row) * params.hidden_size + dimension] =
+       bfloat(moe_combine_value(expert_output, route_rows, routing_weights, residual, params, row, dimension));
+ }
